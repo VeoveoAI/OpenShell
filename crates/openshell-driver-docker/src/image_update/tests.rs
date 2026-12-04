@@ -1151,6 +1151,7 @@ async fn explicit_delete_clears_pending_gap_and_reports_the_deleted_native_resou
         Request::new(DeleteSandboxRequest {
             sandbox_id: String::new(),
             name: fixture.p().name.clone(),
+            keep_workspace: false,
         }),
     )
     .await

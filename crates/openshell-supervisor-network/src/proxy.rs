@@ -17,8 +17,6 @@ use openshell_sandbox_backend::test_support as rpc_test;
 use crate::identity::{BinaryIdentityCache, SuppliedIdentityError};
 use crate::l7::correlation::{HttpOutcome, RequestStage};
 use crate::l7::tls::ProxyTlsState;
-#[cfg(test)]
-use crate::opa::OpaEngine;
 #[cfg(any(test, feature = "test-support"))]
 use crate::policy_dns::ResolvedEndpointStore;
 #[cfg(any(test, feature = "test-support"))]
@@ -9100,154 +9098,6 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
         let destination = SocketAddr::new(answer.address, port);
         let (open, _) = staged_curl_open(destination, engine.current_generation());
         let identity = open.binary_identity;
-        let mut decision = authorize_supplied_identity(
-            &engine,
-            &cache,
-            EgressIntent::connect("db.example".into(), port),
-            &identity,
-        );
-        assert!(!matches!(decision.action, NetworkAction::Deny { .. }));
-        decision.endpoint.destination = Some(DestinationValidationPlan {
-            address_authorization: destination::AddressAuthorization::PinnedResolved(vec![
-                old_address.ip(),
-            ]),
-        });
-        let old_connector =
-            destination::UpstreamConnector::new("db.example", port, vec![old_address]);
-        tokio::time::sleep(Duration::from_millis(1100)).await;
-        let (stream, mut workload) = tokio::io::duplex(4096);
-        let handler = tokio::spawn(handle_mediated_connection(
-            tokio::io::BufReader::new(Box::new(stream)),
-            Some(identity),
-            None,
-            Some(TransparentOpen {
-                destination,
-                authorization: Some((decision, old_connector)),
-                connect_span: None,
-            }),
-            Some(service.clone()),
-            engine,
-            cache,
-            Arc::new(AtomicU32::new(0)),
-            None,
-            None,
-            AgentProposals::default(),
-            Arc::new(None),
-            Arc::new(None),
-            Arc::new(None),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        ));
-        let server = async {
-            let mut upstream = tokio::select! {
-                old = old_listener.accept() => panic!("dispatch dialed stale connector: {old:?}"),
-                fresh = fresh_listener.accept() => fresh.unwrap().0,
-            };
-            set_tcp_nodelay_best_effort(&upstream);
-            let mut probe = [0; 5];
-            upstream.read_exact(&mut probe).await.unwrap();
-            assert_eq!(&probe, b"hello");
-            upstream.write_all(b"fresh").await.unwrap();
-            upstream.shutdown().await.unwrap();
-        };
-        let client = async {
-            workload.write_all(b"hello").await.unwrap();
-            workload.shutdown().await.unwrap();
-            let mut response = Vec::new();
-            workload.read_to_end(&mut response).await.unwrap();
-            assert_eq!(response, b"fresh");
-        };
-        tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::join!(server, client);
-            handler.await.unwrap().unwrap();
-        })
-        .await
-        .expect("dispatch did not complete");
-        let fresh = store
-            .lookup(
-                answer.address,
-                port,
-                answer.policy_generation,
-                Instant::now(),
-            )
-            .unwrap();
-        assert_eq!(
-            fresh.record.contracts[0].pinned_addresses,
-            [IpAddr::from(fresh_ip)]
-        );
-        assert_ne!(fresh.record.mapping_id, answer.mapping_id);
-        dns_task.await.unwrap();
-    }
-
-    #[tokio::test]
-    #[tokio::test]
-    async fn dispatch_rebuilds_staged_connector_after_mapping_expiry() {
-        use crate::policy_dns::AddressFamily;
-        use hickory_proto::{
-            op::{Message, OpCode},
-            rr::{RData, Record, rdata::A},
-        };
-        use std::time::{Duration, Instant};
-
-        let Some(fresh_ip) = non_loopback_test_ipv4() else {
-            return;
-        };
-        // The staged connector targets A; dispatch must dial the refreshed B.
-        // Both listeners use the same port so only the selected IP differs.
-        let old_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let old_address = old_listener.local_addr().unwrap();
-        let port = old_address.port();
-        let fresh_listener = TcpListener::bind((fresh_ip, port)).await.unwrap();
-        let policy = POLICY_DNS_OPEN_POLICY.replace(
-            "port: 5432, protocol: tcp",
-            &format!("port: {port}, protocol: tcp, tls: skip"),
-        );
-        let engine = Arc::new(
-            native_identity_engine(
-                include_str!("../data/sandbox-policy.rego"),
-                &policy_with_native_executable_paths(&policy),
-            )
-            .unwrap(),
-        );
-        let cache = Arc::new(BinaryIdentityCache::new());
-        let store = policy_dns_test_store();
-        let dns_socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let resolver = SocketTrustedResolver::new(dns_socket.local_addr().unwrap());
-        let dns_task = tokio::spawn(async move {
-            for _ in 0..2 {
-                let mut wire = [0; 8192];
-                let (length, peer) = dns_socket.recv_from(&mut wire).await.unwrap();
-                let query = Message::from_vec(&wire[..length]).unwrap();
-                let mut response = Message::response(query.metadata.id, OpCode::Query);
-                response.queries = query.queries.clone();
-                response.add_answer(Record::from_rdata(
-                    query.queries[0].name.clone(),
-                    0,
-                    RData::A(A(fresh_ip)),
-                ));
-                dns_socket
-                    .send_to(&response.to_vec().unwrap(), peer)
-                    .await
-                    .unwrap();
-            }
-        });
-        let service = Arc::new(PolicyDnsService::new(
-            engine.clone(),
-            resolver,
-            store.clone(),
-            None,
-        ));
-        let answer = service
-            .answer_query("db.example", AddressFamily::Ipv4, Instant::now())
-            .await
-            .unwrap();
-        let destination = SocketAddr::new(answer.address, port);
-        let (open, _) = staged_curl_open(destination, engine.current_generation());
-        let identity = open.binary_identity;
         let network_engine = PolicyEngine::from(engine);
         let mut decision = authorize_supplied_identity(
             &network_engine,
@@ -11127,6 +10977,7 @@ process:
             network_engine.clone(),
             source,
             None,
+            None,
             PolicyDnsRuntimeConfig::for_epoch(7)
                 .unwrap()
                 .with_ipv6_egress(true)
@@ -11426,6 +11277,7 @@ process:
             rpc_test::network(Arc::new(ChannelMediationSource {
                 dns: tokio::sync::Mutex::new(dns_rx),
             })),
+            None,
             None,
             PolicyDnsRuntimeConfig::for_epoch(9)
                 .unwrap()
@@ -12558,6 +12410,7 @@ network_policies:
             let mut client: ProxyClient = tokio::io::BufReader::new(Box::new(client));
             let (activity, mut events) = mpsc::channel(4);
             Box::pin(handle_forward_proxy(
+                None,
                 "GET",
                 &target,
                 request.as_bytes(),
@@ -12915,6 +12768,7 @@ when {{
         Box::pin(tokio::time::timeout(
             std::time::Duration::from_secs(30),
             Box::pin(handle_forward_proxy(
+                None,
                 "GET",
                 &target,
                 request.as_bytes(),
@@ -17781,6 +17635,7 @@ network_policies:
             TestHashMap::from([(
                 "BOT_TOKEN".into(),
                 StaticCredentialBinding {
+                    request_scope: None,
                     credential_identity: "provider:BOT_TOKEN".into(),
                     workload_credential_handle: String::new(),
                     endpoints: vec![StaticCredentialEndpointBinding {

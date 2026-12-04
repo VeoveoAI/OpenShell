@@ -2380,6 +2380,7 @@ network_policies:
                             port: 80,
                             path: "/**".to_string(),
                         }],
+                        request_scope: None,
                         credential_identity: format!("provider:{key}"),
                         workload_credential_handle: if key == "API_KEY" {
                             "a".repeat(64)

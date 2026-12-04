@@ -794,7 +794,7 @@ pub(crate) fn test_service_with_gateway(
             &self,
             _name: &NormalizedName,
             _family: AddressFamily,
-        ) -> Result<TrustedAnswer, resolver::ResolveError> {
+        ) -> Result<TrustedAnswer, ResolveError> {
             Ok(TrustedAnswer {
                 addresses: self.0.clone(),
                 ttl: MAX_MAPPING_TTL,
@@ -1023,7 +1023,7 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
     }
 
     struct ScriptedResolver {
-        answers: Mutex<std::collections::VecDeque<Result<TrustedAnswer, resolver::ResolveError>>>,
+        answers: Mutex<std::collections::VecDeque<Result<TrustedAnswer, ResolveError>>>,
         calls: AtomicUsize,
     }
 
@@ -1032,7 +1032,7 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
             &self,
             _: &NormalizedName,
             _: AddressFamily,
-        ) -> Result<TrustedAnswer, resolver::ResolveError> {
+        ) -> Result<TrustedAnswer, ResolveError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             self.answers
                 .lock()
@@ -1051,7 +1051,7 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
 
     fn scripted_service(
         policy: &str,
-        answers: Vec<Result<TrustedAnswer, resolver::ResolveError>>,
+        answers: Vec<Result<TrustedAnswer, ResolveError>>,
     ) -> PolicyDnsService<ScriptedResolver> {
         let base = service(policy, vec![]);
         PolicyDnsService::new(
@@ -1079,7 +1079,7 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
     #[tokio::test]
     async fn expired_mapping_refresh_validates_backs_off_and_recovers() {
         for (case, failure, sweep) in [
-            ("NXDOMAIN", Err(resolver::ResolveError::NxDomain), false),
+            ("NXDOMAIN", Err(ResolveError::NxDomain), false),
             ("forbidden address", Ok(dns_answer(&["127.0.0.1"])), true),
         ] {
             let service = scripted_service(
@@ -1366,6 +1366,7 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
                     &[endpoint],
                     &NormalizedName::parse("db.example").unwrap(),
                     None,
+                    None,
                 )
                 .unwrap(),
             )
@@ -1420,6 +1421,7 @@ network_policies:
             let eligible = eligible_endpoints(
                 &snapshot.endpoints,
                 &NormalizedName::parse("api.example").unwrap(),
+                None,
                 None,
             )
             .unwrap();
