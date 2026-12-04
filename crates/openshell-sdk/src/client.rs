@@ -2052,7 +2052,7 @@ fn error_message(err: &SdkError) -> Option<&str> {
         | SdkError::OutOfRange { message, .. }
         | SdkError::Rpc { message, .. }
         | SdkError::Tls { message }
-        | SdkError::Connect { message } => Some(message),
+        | SdkError::Connect { message, .. } => Some(message),
         SdkError::Io { .. } => None,
     }
 }
@@ -2098,7 +2098,7 @@ fn with_message_suffix(err: SdkError, suffix: &str) -> SdkError {
         // only stops on gateway statuses. Listing them keeps this match
         // exhaustive, so a new variant forces a decision here.
         SdkError::Tls { message } => SdkError::Tls { message },
-        SdkError::Connect { message } => SdkError::Connect { message },
+        error @ SdkError::Connect { .. } => error,
         SdkError::Io { source } => SdkError::Io { source },
     }
 }
@@ -2457,6 +2457,31 @@ mod tests {
             seeds.len() > 1,
             "per-call seeds must differ so clients do not retry in lockstep"
         );
+    }
+
+    #[test]
+    fn retry_annotation_preserves_the_typed_transport_cause() {
+        let source = Box::new(
+            tonic::transport::Endpoint::from_shared("http://[")
+                .expect_err("synthetic invalid endpoint must fail before a connection"),
+        );
+        let source_address = std::ptr::from_ref(source.as_ref());
+        let error = SdkError::Connect {
+            message: "synthetic connection failure".into(),
+            source: Some(source),
+        };
+        assert_eq!(error_message(&error), Some("synthetic connection failure"));
+        let unchanged = with_message_suffix(error, " after 2 attempts");
+        match unchanged {
+            SdkError::Connect {
+                message,
+                source: Some(source),
+            } => {
+                assert_eq!(message, "synthetic connection failure");
+                assert!(std::ptr::eq(source.as_ref(), source_address));
+            }
+            other => panic!("transport cause was not retained: {other:?}"),
+        }
     }
 
     #[test]
