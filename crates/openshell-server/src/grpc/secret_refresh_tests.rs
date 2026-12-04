@@ -89,6 +89,7 @@ async fn import_profile_with_material(
             strategy: strategy as i32,
             token_url: token_url.to_string(),
             scopes: Vec::new(),
+            request_scope: None,
             refresh_before: Some(prost_types::Duration {
                 seconds: 300,
                 nanos: 0,

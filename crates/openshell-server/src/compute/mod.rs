@@ -7119,8 +7119,8 @@ impl ComputeRuntime {
                 );
                 return Ok(());
             }
-            if is_persistent(sandbox) && sandbox.phase() != i32::from(SandboxPhase::Deleting) {
-                return self.retain_missing_runtime_locked(sandbox).await;
+            if is_persistent(&sandbox) && sandbox.phase() != i32::from(SandboxPhase::Deleting) {
+                return self.retain_missing_runtime_locked(&sandbox).await;
             }
             // The watcher told us this sandbox's compute resource is gone, so
             // no request-side DeleteSandbox call is coming — release

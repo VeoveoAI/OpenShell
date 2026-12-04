@@ -28,7 +28,7 @@ use openshell_credential_issuer::refresh::{
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
-use tonic::{Code, Status};
+use tonic::Status;
 use tracing::{info, warn};
 const EXPIRATION_PRESENT_ANNOTATION: &str = "openshell.nvidia.com/refresh-expiration-present";
 pub fn is_gateway_mintable_strategy(strategy: ProviderCredentialRefreshStrategy) -> bool {

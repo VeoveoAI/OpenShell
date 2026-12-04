@@ -45,7 +45,7 @@ impl RelayContext<'_> {
     /// header credential custody. Other inspection/transformation contracts
     /// remain HTTP/1-only and must not be bypassed by negotiating HTTP/2.
     pub(super) fn allows_http2(&self) -> bool {
-        let PreparedHttpPolicy::Inspect { configs, .. } = &self.policy else {
+        let PreparedHttpPolicy::Inspect { configs, evaluator } = &self.policy else {
             return false;
         };
         let [config] = configs.as_slice() else {
@@ -57,7 +57,11 @@ impl RelayContext<'_> {
             && !config.request_body_credential_rewrite
             && !config.websocket_credential_rewrite
             && matches!(
-                super::middleware_uninspectable_gate(self.middleware_engine, self.request),
+                evaluator
+                    .query_middleware_chain(&crate::l7::middleware::middleware_network_input(
+                        self.request
+                    ))
+                    .map(|chain| crate::l7::middleware::uninspectable_traffic_gate(&chain)),
                 Ok(crate::l7::middleware::UninspectableTrafficGate::Unrestricted)
             )
     }
@@ -950,6 +954,36 @@ network_policies:
         L7RouteSnapshot {
             configs,
             l7_policy_generation: decision.policy_generation,
+        }
+    }
+
+    #[test]
+    fn http2_requires_rest_without_matching_middleware() {
+        for (middleware, allowed) in [
+            ("", true),
+            (
+                "network_middlewares:\n  scan:\n    middleware: test/scan\n    on_error: fail_closed\n    endpoints:\n      include: [\"example.com\"]\n",
+                false,
+            ),
+            (
+                "network_middlewares:\n  scan:\n    middleware: test/scan\n    on_error: fail_open\n    endpoints:\n      include: [\"example.com\"]\n",
+                false,
+            ),
+        ] {
+            let engine = Arc::new(
+                OpaEngine::from_strings(
+                    POLICY_REGO,
+                    &format!("{CURL_EXAMPLE_REST_POLICY}\n{middleware}"),
+                )
+                .unwrap(),
+            );
+            let decision = authorized_decision(&engine);
+            let route = inspected_route(&decision);
+            let request = request_context();
+            let network = PolicyEngine::from(engine);
+            let context = prepare_http_relay(Some(&route), &network, &decision, &request)
+                .expect("native REST relay must prepare");
+            assert_eq!(context.allows_http2(), allowed);
         }
     }
 

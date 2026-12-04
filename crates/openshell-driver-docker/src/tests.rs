@@ -1083,6 +1083,26 @@ async fn start_sandbox_span_does_not_capture_launch_authentication() {
 }
 
 #[tokio::test]
+async fn delete_refuses_retained_workspace_before_contacting_docker() {
+    let driver = test_driver_with_config(runtime_config());
+    let error = ComputeDriver::delete_sandbox(
+        &driver,
+        Request::new(DeleteSandboxRequest {
+            sandbox_id: "sandbox-id".to_string(),
+            name: String::new(),
+            keep_workspace: true,
+        }),
+    )
+    .await
+    .expect_err("Docker does not support retained-home replacement");
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(
+        error.message(),
+        openshell_core::driver_utils::workspace_keep_unsupported("docker").message()
+    );
+}
+
+#[tokio::test]
 async fn tracing_lifecycle_rpc_failures_export_docker_operation_spans() {
     use opentelemetry_sdk::trace::{InMemorySpanExporterBuilder, SdkTracerProvider};
     use tracing::instrument::WithSubscriber as _;

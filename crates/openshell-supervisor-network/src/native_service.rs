@@ -179,7 +179,7 @@ impl NativeServiceDestination {
     pub(crate) fn sockets(&self) -> &[SocketAddr] {
         &self.sockets
     }
-    pub(crate) fn restrict_to(self, addresses: &[IpAddr]) -> Option<Self> {
+    pub(crate) fn restrict_to(&self, addresses: &[IpAddr]) -> Option<Self> {
         let sockets = self
             .sockets
             .iter()
@@ -190,7 +190,7 @@ impl NativeServiceDestination {
             return None;
         }
         Some(Self {
-            host: self.host,
+            host: self.host.clone(),
             sockets: sockets.into(),
         })
     }

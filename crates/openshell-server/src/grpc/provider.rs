@@ -9917,7 +9917,11 @@ pub(super) mod tests {
             .await
             .unwrap();
         mock_github_installation_token(&server).await;
-        let changes = state.refresh.sweep().await.unwrap();
+        let changes = state
+            .refresh
+            .sweep(std::time::Duration::from_secs(60))
+            .await
+            .unwrap();
         assert_eq!(changes.len(), 1);
         assert!(changes[0].completed_mint.is_some());
     }

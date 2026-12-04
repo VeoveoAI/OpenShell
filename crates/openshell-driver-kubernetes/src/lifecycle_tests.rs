@@ -80,7 +80,7 @@ mod sandbox_deletion {
             .sandbox_api_version
             .set(SANDBOX_VERSION_V1BETA1)
             .expect("set test Sandbox API version");
-        let result = driver.delete_sandbox("sandbox-id").await;
+        let result = driver.delete_sandbox("sandbox-id", false).await;
         assert_eq!(
             observed_attempts.load(std::sync::atomic::Ordering::Relaxed),
             1

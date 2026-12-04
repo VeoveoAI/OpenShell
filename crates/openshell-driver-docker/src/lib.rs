@@ -3526,11 +3526,6 @@ impl ComputeDriver for DockerComputeDriver {
     ) -> Result<Response<GetSandboxResponse>, Status> {
         let request = request.into_inner();
         require_sandbox_identifier(&request.sandbox_id, &request.name)?;
-        if request.keep_workspace {
-            return span_status.finish(Err(
-                openshell_core::driver_utils::workspace_keep_unsupported("docker"),
-            ));
-        }
 
         let sandbox = self
             .get_sandbox_snapshot(&request.sandbox_id, &request.name)
@@ -3679,6 +3674,11 @@ impl ComputeDriver for DockerComputeDriver {
         let span_status = openshell_otel::ErrorStatusGuard::current();
         let mut request = request.into_inner();
         require_sandbox_identifier(&request.sandbox_id, &request.name)?;
+        if request.keep_workspace {
+            return span_status.finish(Err(
+                openshell_core::driver_utils::workspace_keep_unsupported("docker"),
+            ));
+        }
 
         let Some(id) = self
             .resolve_lifecycle_id(&request.sandbox_id, &request.name)

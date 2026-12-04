@@ -5333,11 +5333,7 @@ impl KubernetesComputeDriver {
                     .workspace_claim_awaits_adoption(&obj_namespace, &kube_name)
                     .await?);
         if keep_workspace {
-            let resource_uid = preconditions
-                .uid
-                .as_deref()
-                .ok_or_else(|| "sandbox resource has no UID".to_string())?;
-            self.keep_workspace_claim(&obj_namespace, &kube_name, Some(resource_uid))
+            self.keep_workspace_claim(&obj_namespace, &kube_name, Some(&uid))
                 .await?;
         }
         let delete_api = self
@@ -5387,10 +5383,7 @@ impl KubernetesComputeDriver {
                         match tokio::time::timeout(KUBE_API_TIMEOUT, delete_api.api.get(&kube_name))
                             .await
                         {
-                            Ok(Err(KubeError::Api(kube::core::ErrorResponse {
-                                code: 404,
-                                ..
-                            }))) => break,
+                            Ok(Err(KubeError::Api(status))) if status.code == 404 => break,
                             Ok(Ok(_)) if tokio::time::Instant::now() < deadline => {
                                 tokio::time::sleep(STOP_INITIAL_POLL_INTERVAL).await;
                             }

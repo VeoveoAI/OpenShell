@@ -617,6 +617,11 @@ Installation configuration selects whether gateway service routing is enabled;
 source integration does not enable it for every deployment. Native DNS refresh
 must retain its source pin and reject revoked or newly forbidden destinations.
 
+The HTTP/2 relay admits only the supported REST contract and checks matching
+middleware against its pinned native tunnel-policy snapshot. A matching middleware
+chain or evaluation failure keeps the connection on the inspectable HTTP/1 path;
+it does not consult a mutable policy engine after relay preparation.
+
 Native Docker workspace storage retains the sandbox identity across stop/resume
 and native image updates. It does not promise retained-home adoption by a new
 sandbox ID with the same display name. Docker continues to reject
