@@ -9919,7 +9919,7 @@ pub(super) mod tests {
         mock_github_installation_token(&server).await;
         let changes = state
             .refresh
-            .sweep(std::time::Duration::from_secs(60))
+            .sweep(std::time::Duration::from_mins(1))
             .await
             .unwrap();
         assert_eq!(changes.len(), 1);

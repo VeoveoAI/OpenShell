@@ -1459,7 +1459,7 @@ fn relay_channel(
     }
 }
 
-/// ForwardTcp returns success only after the supervisor has claimed its relay.
+/// `ForwardTcp` returns success only after the supervisor has claimed its relay.
 /// Keep the real claim (and peer stream) alive while checking the audit record.
 async fn claim_forward_relay(
     state: &crate::ServerState,
