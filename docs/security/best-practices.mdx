@@ -290,7 +290,9 @@ Gateway transport uses TLS, with client certificate checks available where the d
 
 ### SSH Tunnel Authentication
 
-SSH connections to sandboxes travel through the gateway over the sandbox supervisor's authenticated control path. Each SSH connect call also carries a short-lived session token scoped to a specific sandbox. The sandbox never exposes an SSH port on the network. Its SSH daemon listens on a local Unix socket that only the sandbox's own supervisor process can reach.
+SSH connections travel through the gateway and the supervisor's authenticated control path. When the gateway advertises direct SSH, the CLI opens the relay with its gateway credentials and the immutable ID of the selected sandbox. The gateway checks SSH access, workspace membership and sandbox identity on each connection. A refusal ends the attempt.
+
+Older gateways, local-development identities and deployments that intercept SSH session creation or revocation use sandbox-scoped session tokens. Older clients can continue to use those tokens on a new gateway. Both modes share the per-sandbox SSH connection limit. The sandbox SSH daemon listens on a local Unix socket accessible to its supervisor.
 
 Service forwards (`openshell forward`) use the same relay path but carry no session token. The gateway authorizes each forwarded connection against the caller's gateway identity and workspace membership, and the `[openshell.gateway.tcp_forwarding]` budgets apply.
 

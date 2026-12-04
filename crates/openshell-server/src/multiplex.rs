@@ -304,7 +304,14 @@ impl MultiplexService {
             SupervisorHostServer::new(crate::grpc::supervisor_host::SupervisorHostService::new(
                 self.state.clone(),
             ))
-            .max_decoding_message_size(MAX_GRPC_DECODE_SIZE),
+            .max_decoding_message_size(
+                self.state
+                    .compute
+                    .supervisor_host()
+                    .map_or(MAX_GRPC_DECODE_SIZE, |controller| {
+                        controller.pool_limits().max_host_message_bytes()
+                    }),
+            ),
             openshell,
         );
         let reflection = self.state.reflection_service.clone();
@@ -322,11 +329,7 @@ impl MultiplexService {
             self.state.gateway_interceptors.clone(),
             Some(self.state.clone()),
         );
-        let authz_policy = self.state.config.oidc.as_ref().map(|oidc| AuthzPolicy {
-            admin_role: oidc.admin_role.clone(),
-            user_role: oidc.user_role.clone(),
-            scopes_enabled: !oidc.scopes_claim.is_empty(),
-        });
+        let authz_policy = self.state.config.oidc.as_ref().map(AuthzPolicy::from);
         let authenticator_chain = build_authenticator_chain(&self.state);
         let grpc_service = AuthGrpcRouter::with_peer_identity(
             GrpcRouter::new(openshell, reflection)
@@ -347,8 +350,9 @@ impl MultiplexService {
         .with_operator(operator)
         .with_connection_source(source)
         .with_logons(self.state.logons.clone());
-        let grpc_service =
+        let mut grpc_service =
             GrpcRateLimitService::new(grpc_service, self.state.grpc_rate_limiter.clone());
+        grpc_service.provider_token_limiter = self.state.provider_token_rate_limiter.clone();
         let http_service = http_router(self.state.clone());
 
         let grpc_service = request_id_middleware!(grpc_service);
@@ -547,7 +551,7 @@ where
             if grpc_status_from_response(&response) != "0"
                 || response
                     .headers()
-                    .get("openshell-replayed")
+                    .get(crate::grpc::mutation_replay::REPLAYED_HEADER)
                     .is_some_and(|value| value == "true")
                 || !interceptors.has_post_commit(&intercepted)
             {
@@ -930,6 +934,7 @@ impl GrpcRateLimiter {
 struct GrpcRateLimitService<S> {
     inner: S,
     limiter: Option<GrpcRateLimiter>,
+    provider_token_limiter: Option<GrpcRateLimiter>,
     /// Set by `poll_ready` when it reports synthetic readiness for an
     /// exhausted limiter without polling the inner service. The paired `call`
     /// must then reject with `RESOURCE_EXHAUSTED` instead of forwarding to an
@@ -944,6 +949,7 @@ impl<S> GrpcRateLimitService<S> {
         Self {
             inner,
             limiter,
+            provider_token_limiter: None,
             rate_limited: false,
         }
     }
@@ -974,6 +980,10 @@ where
             .limiter
             .as_ref()
             .is_some_and(|limiter| !limiter.has_capacity())
+            && self
+                .provider_token_limiter
+                .as_ref()
+                .is_none_or(|limiter| !limiter.has_capacity())
         {
             self.rate_limited = true;
             return Poll::Ready(Ok(()));
@@ -993,11 +1003,15 @@ where
                 tonic::Status::resource_exhausted("gRPC rate limit exceeded").into_http();
             return Box::pin(async move { Ok(response) });
         }
-        if self
-            .limiter
-            .as_ref()
-            .is_some_and(|limiter| !limiter.allow())
+        let limiter = if req.uri().path() == "/openshell.v1.OpenShell/GetSandboxProviderAccessToken"
         {
+            self.provider_token_limiter
+                .as_ref()
+                .or(self.limiter.as_ref())
+        } else {
+            self.limiter.as_ref()
+        };
+        if limiter.is_some_and(|limiter| !limiter.allow()) {
             let response =
                 tonic::Status::resource_exhausted("gRPC rate limit exceeded").into_http();
             return Box::pin(async move { Ok(response) });
@@ -1725,7 +1739,8 @@ mod tests {
     use tower::Service;
 
     #[derive(Clone)]
-    struct PostCommitTestInterceptor;
+    struct PostCommitTestInterceptor(&'static str);
+    const CREATE_SANDBOX_RPC: &str = "openshell.v1.OpenShell/CreateSandbox";
 
     #[tonic::async_trait]
     impl GatewayInterceptor for PostCommitTestInterceptor {
@@ -1739,7 +1754,7 @@ mod tests {
                 bindings: vec![InterceptorBinding {
                     id: "audit-create-sandbox".to_string(),
                     selector: Some(InterceptorSelector {
-                        rpc: "openshell.v1.OpenShell/CreateSandbox".to_string(),
+                        rpc: self.0.to_string(),
                         service: String::new(),
                         method: String::new(),
                     }),
@@ -1783,13 +1798,16 @@ mod tests {
         Bytes::from(frame)
     }
 
-    async fn post_commit_test_runtime() -> (GatewayInterceptorRuntime, tokio::task::JoinHandle<()>)
-    {
+    async fn post_commit_test_runtime(
+        rpc: &'static str,
+    ) -> (GatewayInterceptorRuntime, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let task = tokio::spawn(async move {
             tonic::transport::Server::builder()
-                .add_service(GatewayInterceptorServer::new(PostCommitTestInterceptor))
+                .add_service(GatewayInterceptorServer::new(PostCommitTestInterceptor(
+                    rpc,
+                )))
                 .serve_with_incoming(TcpListenerStream::new(listener))
                 .await
                 .unwrap();
@@ -1803,6 +1821,66 @@ mod tests {
         .unwrap()
         .unwrap();
         (runtime, task)
+    }
+
+    #[tokio::test]
+    async fn direct_ssh_preserves_ssh_session_interceptor_bindings() {
+        use openshell_core::forward::DIRECT_SSH_HEADER;
+        use openshell_core::proto::{
+            GetSandboxRequest, Sandbox, SandboxPhase, TcpForwardFrame, TcpForwardInit,
+            datamodel::v1::ObjectMeta, open_shell_client::OpenShellClient, tcp_forward_frame,
+            tcp_forward_init, workspace_selector,
+        };
+        for rpc in [
+            "openshell.v1.OpenShell/CreateSshSession",
+            "openshell.v1.OpenShell/RevokeSshSession",
+            CREATE_SANDBOX_RPC,
+        ] {
+            let (runtime, task) = post_commit_test_runtime(rpc).await;
+            let mut state = crate::grpc::test_support::test_server_state().await;
+            Arc::get_mut(&mut state).unwrap().gateway_interceptors = Some(runtime);
+            let mut sandbox = Sandbox {
+                metadata: Some(ObjectMeta {
+                    id: "sb-1".into(),
+                    name: "agent".into(),
+                    workspace: "default".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            sandbox.set_phase(SandboxPhase::Ready as i32);
+            state.store.put_message(&sandbox).await.unwrap();
+            let mut client = OpenShellClient::new(OpenShellServer::with_interceptor(
+                OpenShellService::new(state),
+                crate::test_support::authenticate_as_dev_user,
+            ));
+            let lookup = GetSandboxRequest {
+                name: "agent".into(),
+                workspace_scope: Some(workspace_selector("default")),
+            };
+            let response = client.get_sandbox(lookup).await.unwrap();
+            assert_eq!(
+                response.metadata().contains_key(DIRECT_SSH_HEADER),
+                rpc == CREATE_SANDBOX_RPC,
+                "{rpc}"
+            );
+            if rpc != CREATE_SANDBOX_RPC {
+                let frame = TcpForwardFrame {
+                    payload: Some(tcp_forward_frame::Payload::Init(TcpForwardInit {
+                        workspace: "default".into(),
+                        sandbox: "agent".into(),
+                        target: Some(tcp_forward_init::Target::DirectSshSandboxId("sb-1".into())),
+                        ..Default::default()
+                    })),
+                };
+                let denied = client
+                    .forward_tcp(tokio_stream::iter([frame]))
+                    .await
+                    .unwrap_err();
+                assert_eq!(denied.code(), tonic::Code::PermissionDenied, "{rpc}");
+            }
+            task.abort();
+        }
     }
 
     #[test]
@@ -2004,7 +2082,7 @@ mod tests {
 
     #[tokio::test]
     async fn post_commit_decode_failure_preserves_committed_response() {
-        let (runtime, interceptor_task) = post_commit_test_runtime().await;
+        let (runtime, interceptor_task) = post_commit_test_runtime(CREATE_SANDBOX_RPC).await;
         let committed = Arc::new(AtomicUsize::new(0));
         let committed_for_service = committed.clone();
         let committed_body = Bytes::from_static(b"malformed committed gRPC response");
@@ -2052,7 +2130,7 @@ mod tests {
             &self,
             request: tonic::Request<DescribeRequest>,
         ) -> Result<tonic::Response<InterceptorManifest>, tonic::Status> {
-            let mut manifest = PostCommitTestInterceptor
+            let mut manifest = PostCommitTestInterceptor(CREATE_SANDBOX_RPC)
                 .describe(request)
                 .await?
                 .into_inner();
@@ -2110,7 +2188,7 @@ mod tests {
             &self,
             request: tonic::Request<ProviderProfileSnapshotRequest>,
         ) -> Result<tonic::Response<ProviderProfileSnapshot>, tonic::Status> {
-            PostCommitTestInterceptor
+            PostCommitTestInterceptor(CREATE_SANDBOX_RPC)
                 .snapshot_provider_profiles(request)
                 .await
         }
@@ -2443,6 +2521,55 @@ mod tests {
             0,
             "inner service must not be called when poll_ready short-circuited the limiter",
         );
+    }
+
+    #[tokio::test]
+    async fn provider_token_budget_is_shared_across_connections_and_isolated_from_control() {
+        let config = Config::new(None).with_grpc_rate_limit(Some(1), Some(60));
+        let control = GrpcRateLimiter::from_config(&config);
+        let tokens = GrpcRateLimiter::from_config(&config);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut service = GrpcRateLimitService::new(CountingGrpcService { calls }, control);
+        service.provider_token_limiter = tokens;
+        let mut other_connection = service.clone();
+        let token_request = || {
+            Request::builder()
+                .uri("/openshell.v1.OpenShell/GetSandboxProviderAccessToken")
+                .body(())
+                .unwrap()
+        };
+        let first = service
+            .ready()
+            .await
+            .unwrap()
+            .call(token_request())
+            .await
+            .unwrap();
+        assert_eq!(grpc_status_from_response(&first), "0");
+        let exhausted = other_connection
+            .ready()
+            .await
+            .unwrap()
+            .call(token_request())
+            .await
+            .unwrap();
+        assert_eq!(grpc_status_from_response(&exhausted), "8");
+        let control = service
+            .ready()
+            .await
+            .unwrap()
+            .call(Request::new(()))
+            .await
+            .unwrap();
+        assert_eq!(grpc_status_from_response(&control), "0");
+        let exhausted = service
+            .ready()
+            .await
+            .unwrap()
+            .call(Request::new(()))
+            .await
+            .unwrap();
+        assert_eq!(grpc_status_from_response(&exhausted), "8");
     }
 
     #[tokio::test]
@@ -4526,6 +4653,39 @@ mod tests {
             assert_boundary_finding(&events[0], &events[1]);
         }
 
+        /// Answers every request with `status` and its details, in the
+        /// response headers, or in the trailers of a stream when `streamed`.
+        #[derive(Clone)]
+        struct DetailedStatusHandler {
+            status: tonic::Status,
+            streamed: bool,
+        }
+
+        impl<B: Send + 'static> Service<Request<B>> for DetailedStatusHandler {
+            type Response = Response<tonic::body::Body>;
+            type Error = Infallible;
+            type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+            fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn call(&mut self, _req: Request<B>) -> Self::Future {
+                use http_body::Frame;
+                use http_body_util::StreamBody;
+                let response = self.status.clone().into_http::<tonic::body::Body>();
+                if !self.streamed {
+                    return Box::pin(async move { Ok(response) });
+                }
+                let trailers = response.headers().clone();
+                let body = tonic::body::Body::new(StreamBody::new(tokio_stream::iter([
+                    Ok::<_, Infallible>(Frame::data(Bytes::from_static(b"frame"))),
+                    Ok(Frame::trailers(trailers)),
+                ])));
+                Box::pin(async move { Ok(Response::new(body)) })
+            }
+        }
+
         /// Answers every request with `code`.
         #[derive(Clone)]
         struct StatusHandler(tonic::Code);
@@ -4780,6 +4940,70 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn failed_mutation_records_the_gateway_error_reason() {
+            use http_body_util::BodyExt;
+            use openshell_core::rpc_error::{ERROR_DOMAIN, ErrorDetails, StatusExt};
+            let with_reason = |reason: &str, domain: &str| {
+                tonic::Status::with_error_details(
+                    tonic::Code::Aborted,
+                    "refused",
+                    ErrorDetails::with_error_info(reason, domain, std::collections::HashMap::new()),
+                )
+            };
+            let cases = [
+                (
+                    openshell_core::rpc_error::resource_version_conflict("stale", Some(7)),
+                    "rejected:aborted:RESOURCE_VERSION_CONFLICT",
+                ),
+                (
+                    openshell_core::rpc_error::failed_precondition(
+                        "REQUEST_OUTCOME_UNCERTAIN",
+                        "uncertain",
+                    ),
+                    "rejected:failed_precondition:REQUEST_OUTCOME_UNCERTAIN",
+                ),
+                (
+                    with_reason("UPSTREAM_REASON", "example.com"),
+                    "rejected:aborted",
+                ),
+                (
+                    with_reason("not a reason", ERROR_DOMAIN),
+                    "rejected:aborted",
+                ),
+                (
+                    with_reason(&"A".repeat(65), ERROR_DOMAIN),
+                    "rejected:aborted",
+                ),
+            ];
+            for streamed in [false, true] {
+                for (status, detail) in &cases {
+                    let capture = OcsfCapture::default();
+                    let _guard = capture.install();
+
+                    let handler = DetailedStatusHandler {
+                        status: status.clone(),
+                        streamed,
+                    };
+                    let res = user_router(handler)
+                        .call(request_with_id("/openshell.v1.OpenShell/UpdateConfig"))
+                        .await
+                        .unwrap();
+                    res.into_body().collect().await.unwrap();
+
+                    let events = authorization_events(&capture);
+                    assert_eq!(events.len(), 1, "{events:?}");
+                    let event = &events[0];
+                    assert_eq!(event["status_id"], 2, "{event}");
+                    assert_eq!(
+                        event["status_detail"], *detail,
+                        "streamed={streamed} {event}"
+                    );
+                    assert_eq!(event["message"], format!("mutation failed: {detail}"));
+                }
+            }
+        }
+
+        #[tokio::test]
         async fn dropped_stream_records_an_unknown_outcome() {
             let capture = OcsfCapture::default();
             let _guard = capture.install();
@@ -4861,6 +5085,52 @@ mod tests {
                 .unwrap();
 
             assert!(authorization_events(&capture).is_empty());
+        }
+
+        /// Answers every request with a stored result replayed by request ID.
+        #[derive(Clone)]
+        struct ReplayHandler;
+
+        impl<B: Send + 'static> Service<Request<B>> for ReplayHandler {
+            type Response = Response<tonic::body::Body>;
+            type Error = Infallible;
+            type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+            fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn call(&mut self, _req: Request<B>) -> Self::Future {
+                Box::pin(async move {
+                    let mut response = Response::new(tonic::body::Body::empty());
+                    response.headers_mut().insert(
+                        crate::grpc::mutation_replay::REPLAYED_HEADER,
+                        "true".parse().unwrap(),
+                    );
+                    Ok(response)
+                })
+            }
+        }
+
+        #[tokio::test]
+        async fn replayed_mutation_records_a_no_op() {
+            let capture = OcsfCapture::default();
+            let _guard = capture.install();
+
+            user_router(ReplayHandler)
+                .call(request_with_id("/openshell.v1.OpenShell/CreateWorkspace"))
+                .await
+                .unwrap();
+
+            let events = authorization_events(&capture);
+            assert_eq!(events.len(), 1, "{events:?}");
+            assert_mutation(&events[0], "CreateWorkspace", 1);
+            assert_eq!(events[0]["status_id"], 1, "{}", events[0]);
+            assert_eq!(
+                events[0]["status_detail"], "no_op:replayed",
+                "{}",
+                events[0]
+            );
         }
 
         /// Assert that `event` is a gateway mutation record for `operation`.

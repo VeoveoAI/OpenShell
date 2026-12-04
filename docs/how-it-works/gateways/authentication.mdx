@@ -14,10 +14,12 @@ This page describes how the CLI resolves a gateway, authenticates with it, and w
 
 When any CLI command needs to talk to the gateway, it resolves the target through a priority chain:
 
-1. `--gateway-endpoint <URL>` flag (direct URL).
+1. `--gateway-endpoint <URL>` flag or `OPENSHELL_GATEWAY_ENDPOINT` environment variable (direct URL).
 2. `-g <NAME>` flag.
 3. `OPENSHELL_GATEWAY` environment variable.
 4. Active gateway from `~/.config/openshell/active_gateway`, falling back to `/etc/openshell/active_gateway` when no user selection exists.
+
+If you specify a profile on the command line and inherit an endpoint from the environment, or vice versa, the CLI uses credentials registered for the endpoint. To use a profile through a different address, such as a local tunnel, pass both `--gateway <name>` and `--gateway-endpoint <URL>` together.
 
 The CLI loads gateway metadata from `~/.config/openshell/gateways/<name>/metadata.json` first and falls back to `/etc/openshell/gateways/<name>/metadata.json` when no user entry exists.
 
@@ -71,6 +73,12 @@ The connection flow:
 
 ### mTLS Operators
 
+An operator mTLS certificate authenticates an operator application or user as
+an administrative principal for an OpenShell gateway. Use this identity for
+gateway administration, including managing workspaces, sandboxes, and providers
+across all workspaces. It supports both administrative automation and interactive
+operator access.
+
 Enable `[openshell.gateway.mtls_auth] operator_enabled = true` to recognize a
 trusted client certificate whose organizational unit is exactly `operator`
 (`OU=operator`). This creates a distinct operator principal with user and
@@ -94,6 +102,10 @@ setting.
 
 See [Providers](/how-it-works/providers/overview#retrieve-runtime-credentials)
 for the credential retrieval contract.
+
+For a Helm deployment example using cert-manager and the chart's CA issuer,
+see [Managing Certificates](/kubernetes/managing-certificates#issue-an-operator-client-certificate).
+It covers how to issue an operator client certificate using cert-manager.
 
 ### Inspect the API with grpcurl
 
@@ -173,6 +185,12 @@ gatewayConfig:
     scopes_claim: ""
 ```
 
+Use OIDC issuer and endpoint URLs whose paths contain no literal caret
+(`^`). If a gateway or login client reports a literal-caret error, confirm
+the intended route with the identity provider administrator and update the
+issuer configuration or discovery document. A literal caret and `%5E` can
+reach different routes on the same host.
+
 The gateway requires HTTPS for OIDC discovery and JWKS retrieval, rejects
 redirects, and trusts the issuer origin for JWKS by default. Add a
 `jwks_allowed_origins` entry only when the identity provider intentionally serves
@@ -217,7 +235,7 @@ client = SandboxClient.from_active_cluster(client_credentials=auth)
   <Tab title="TypeScript">
 
 ```ts
-import { clientCredentials, OpenShellClient } from '@nvidia/openshell-sdk'
+import { clientCredentials, OpenShellClient } from '@ai-openshell/sdk'
 
 const client = await OpenShellClient.connect({
   gateway: 'https://gateway.example.com',

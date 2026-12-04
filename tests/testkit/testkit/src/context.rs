@@ -14,6 +14,7 @@ use rand::Rng;
 
 use crate::cleanup::{CLEANUP_TIMEOUT, Cleanup, Key};
 use crate::cli::{Cli, CliOutput};
+use crate::cli_child::CliChild;
 use crate::cli_sandbox::CliSandboxBuilder;
 use crate::error::{Error, Result, ResultExt};
 use crate::output::Outcome;
@@ -79,6 +80,81 @@ impl Context {
         self.handles.cli.run_with_env(None, env, args).await
     }
 
+    /// Start the CLI with `args` and keep it running, with stdin, stdout,
+    /// and stderr piped to the test. See [`CliChild`].
+    pub fn cli_spawn<I, S>(&self, args: I) -> Result<CliChild>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<std::ffi::OsStr>,
+    {
+        self.handles.cli.spawn(args)
+    }
+
+    /// Like [`Context::cli_spawn`], with `stdin` as the CLI's stdin, such
+    /// as [`std::process::Stdio::null`], a file, or a pseudo-terminal.
+    pub fn cli_spawn_with_stdin<I, S>(
+        &self,
+        args: I,
+        stdin: impl Into<std::process::Stdio>,
+    ) -> Result<CliChild>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<std::ffi::OsStr>,
+    {
+        self.handles.cli.spawn_with_stdin(args, stdin)
+    }
+
+    /// The entry called `name` in a paginated `--output json` listing from
+    /// `list` (e.g. `["sandbox", "template", "list", "--all-workspaces"]`),
+    /// where `collection` is the JSON key holding the entries. Follows every
+    /// page. A listing without that key is an error, so a "not listed" check
+    /// cannot pass on a malformed listing.
+    pub async fn cli_find_listed(
+        &self,
+        list: &[&str],
+        collection: &str,
+        name: &str,
+    ) -> Result<Option<serde_json::Value>> {
+        const PAGE_SIZE: &str = "1000";
+        /// More pages than any test gateway should have; stops a repeated
+        /// token from looping forever.
+        const MAX_PAGES: usize = 1000;
+
+        let mut token = String::new();
+        for _ in 0..MAX_PAGES {
+            let mut args = list.to_vec();
+            args.extend([
+                "--page-size",
+                PAGE_SIZE,
+                "--page-token",
+                &token,
+                "--output",
+                "json",
+            ]);
+            let page: serde_json::Value = self.cli(args).await?.success()?.json()?;
+            let Some(entries) = page[collection].as_array() else {
+                return Err(Error::msg(format!(
+                    "`{}` output has no '{collection}' array",
+                    list.join(" ")
+                )));
+            };
+            if let Some(entry) = entries.iter().find(|entry| entry["name"] == name) {
+                return Ok(Some(entry.clone()));
+            }
+            token = page["next_page_token"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            if token.is_empty() {
+                return Ok(None);
+            }
+        }
+        Err(Error::msg(format!(
+            "`{}` did not finish within {MAX_PAGES} pages",
+            list.join(" ")
+        )))
+    }
+
     /// The CLI that [`Context::cli`] runs, for code that can't borrow the
     /// context, such as a cleanup hook.
     pub fn cli_handle(&self) -> Cli {
@@ -96,28 +172,65 @@ impl Context {
     }
 
     /// A resource name unique to this run: `test-<run-id>-<suffix>`.
+    ///
+    /// Sandbox names can't exceed [`MAX_SANDBOX_NAME_LEN`], so a sandbox
+    /// suffix can have at most 5 characters.
     pub fn name(&self, suffix: &str) -> String {
         format!("test-{}-{suffix}", self.run_id)
     }
 
     /// Start describing a sandbox named `cx.name(suffix)`.
+    ///
+    /// # Panics
+    ///
+    /// If the name is longer than the gateway allows; see
+    /// [`MAX_SANDBOX_NAME_LEN`].
+    #[track_caller]
     pub fn sandbox(&self, suffix: &str) -> SandboxBuilder {
         SandboxBuilder {
             handles: self.handles.clone(),
             policy: None,
+            driver_config: None,
             spec: SandboxSpec {
-                name: Some(self.name(suffix)),
+                name: Some(self.sandbox_name(suffix)),
                 ..SandboxSpec::default()
             },
         }
+    }
+
+    /// Start describing a sandbox named `cx.name(suffix)` from
+    /// [`python_image`](crate::python_image) that idles under `policy`, for
+    /// tests that run Python clients in it with [`Sandbox::exec`].
+    ///
+    /// # Panics
+    ///
+    /// As [`Context::sandbox`].
+    #[track_caller]
+    pub fn python_sandbox(&self, suffix: &str, policy: proto::SandboxPolicy) -> SandboxBuilder {
+        self.sandbox(suffix)
+            .image(crate::python_image())
+            .command(["sleep", "infinity"])
+            .policy(policy)
     }
 
     /// Start describing a sandbox named `cx.name(suffix)` that the
     /// `openshell` CLI creates. Use it for what only `sandbox create`
     /// offers, such as a `--policy` file or `--no-keep`; prefer
     /// [`Context::sandbox`] otherwise.
+    ///
+    /// # Panics
+    ///
+    /// As [`Context::sandbox`].
+    #[track_caller]
     pub fn cli_sandbox(&self, suffix: &str) -> CliSandboxBuilder {
-        CliSandboxBuilder::new(self.handles.clone(), self.name(suffix))
+        CliSandboxBuilder::new(self.handles.clone(), self.sandbox_name(suffix))
+    }
+
+    #[track_caller]
+    fn sandbox_name(&self, suffix: &str) -> String {
+        let name = self.name(suffix);
+        check_sandbox_name(&name);
+        name
     }
 
     /// Track a sandbox the test is about to create through the CLI, so cleanup
@@ -127,7 +240,13 @@ impl Context {
     /// Cleanup deletes the sandbox and waits until it is gone, at the point
     /// in the cleanup order where it was first tracked. Tracking a sandbox
     /// again, for example by adopting it, doesn't move it.
+    ///
+    /// # Panics
+    ///
+    /// If `name` is longer than [`MAX_SANDBOX_NAME_LEN`].
+    #[track_caller]
     pub fn track(&self, name: &str) {
+        check_sandbox_name(name);
         self.handles.track(name);
     }
 
@@ -178,6 +297,18 @@ impl Context {
     /// gateway info reports it. Driver suites check this first, so a suite
     /// pointed at another driver's gateway fails instead of testing it.
     pub async fn expect_compute_driver(&self, name: &str) -> Result {
+        let driver = self.compute_driver().await?;
+        crate::ensure!(
+            driver == name,
+            "the gateway runs compute driver {driver}; expected {name}"
+        );
+        Ok(())
+    }
+
+    /// The gateway's compute driver, such as `docker` or `kubernetes`, for
+    /// tests whose setup depends on it. Fails unless gateway info reports
+    /// exactly one driver, under the same configured and driver name.
+    pub async fn compute_driver(&self) -> Result<String> {
         let info = self
             .handles
             .grpc
@@ -187,22 +318,7 @@ impl Context {
             .await
             .context("get gateway info")?
             .into_inner();
-        let drivers: Vec<(&str, &str)> = info
-            .compute_drivers
-            .iter()
-            .map(|driver| {
-                let reported = driver
-                    .capabilities
-                    .as_ref()
-                    .map_or("", |capabilities| capabilities.driver_name.as_str());
-                (driver.name.as_str(), reported)
-            })
-            .collect();
-        crate::ensure!(
-            matches!(drivers.as_slice(), [(configured, reported)] if *configured == name && *reported == name),
-            "the gateway reports compute drivers (name, driver name) {drivers:?}; expected only {name}"
-        );
-        Ok(())
+        single_compute_driver(&info)
     }
 
     /// Run the cleanup hooks, including deleting the sandboxes the test
@@ -210,6 +326,30 @@ impl Context {
     /// reported separately from the test result.
     pub(crate) async fn cleanup(&self) -> Vec<String> {
         self.handles.cleanup.run(CLEANUP_TIMEOUT).await
+    }
+}
+
+/// The one compute driver `info` reports, when its configured name and the
+/// name the driver reports agree.
+fn single_compute_driver(info: &proto::GetGatewayInfoResponse) -> Result<String> {
+    let drivers: Vec<(&str, &str)> = info
+        .compute_drivers
+        .iter()
+        .map(|driver| {
+            let reported = driver
+                .capabilities
+                .as_ref()
+                .map_or("", |capabilities| capabilities.driver_name.as_str());
+            (driver.name.as_str(), reported)
+        })
+        .collect();
+    match drivers.as_slice() {
+        [(configured, reported)] if configured == reported && !configured.is_empty() => {
+            Ok((*configured).to_string())
+        }
+        _ => Err(Error::msg(format!(
+            "the gateway reports compute drivers (name, driver name) {drivers:?}; expected exactly one"
+        ))),
     }
 }
 
@@ -240,17 +380,19 @@ fn track_sandbox(cleanup: &Cleanup, client: &WorkspaceScopedClient, name: &str) 
 
 /// The generated gRPC client, for public API the SDK does not wrap yet.
 #[derive(Clone)]
-struct Grpc {
+pub(crate) struct Grpc {
     client: OpenShellClient,
     workspace: String,
 }
 
 impl Grpc {
-    async fn client(&self) -> Result<AuthedGrpcClient> {
+    pub(crate) async fn client(&self) -> Result<AuthedGrpcClient> {
         Ok(self.client.raw_grpc_fresh().await?)
     }
 
-    fn scope(&self) -> Option<openshell_sdk::raw::proto::datamodel::v1::WorkspaceSelector> {
+    pub(crate) fn scope(
+        &self,
+    ) -> Option<openshell_sdk::raw::proto::datamodel::v1::WorkspaceSelector> {
         Some(proto::workspace_selector(&self.workspace))
     }
 }
@@ -268,6 +410,10 @@ pub(crate) struct Handles {
 impl Handles {
     pub(crate) fn cli(&self) -> &Cli {
         &self.cli
+    }
+
+    pub(crate) fn grpc(&self) -> &Grpc {
+        &self.grpc
     }
 
     pub(crate) fn track(&self, name: &str) {
@@ -294,6 +440,7 @@ impl Handles {
 pub struct SandboxBuilder {
     handles: Handles,
     policy: Option<proto::SandboxPolicy>,
+    driver_config: Option<serde_json::Value>,
     spec: SandboxSpec,
 }
 
@@ -321,9 +468,33 @@ impl SandboxBuilder {
         self
     }
 
+    /// Attach these providers to the sandbox.
+    pub fn providers<I, S>(mut self, providers: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.spec.providers = providers.into_iter().map(Into::into).collect();
+        self
+    }
+
     /// Create the sandbox with this policy instead of the gateway's default.
     pub fn policy(mut self, policy: proto::SandboxPolicy) -> Self {
         self.policy = Some(policy);
+        self
+    }
+
+    /// Set the template's `driver_config`, a JSON object keyed by driver
+    /// name, as `sandbox create --driver-config-json` does. The gateway
+    /// passes the block for its driver to the driver.
+    ///
+    /// ```ignore
+    /// let driver = cx.compute_driver().await?;
+    /// cx.sandbox("mount")
+    ///     .driver_config(serde_json::json!({ driver: { "mounts": [] } }))
+    /// ```
+    pub fn driver_config(mut self, config: serde_json::Value) -> Self {
+        self.driver_config = Some(config);
         self
     }
 
@@ -346,36 +517,40 @@ impl SandboxBuilder {
     pub async fn create(self) -> Result<Sandbox> {
         let name = self.spec.name.clone().unwrap_or_default();
         self.handles.track(&name);
-        let id = match self.policy {
-            None => {
-                self.handles
-                    .client
-                    .create_sandbox(self.spec)
-                    .await
-                    .context(format!("create sandbox {name}"))?
-                    .id
-            }
-            // The SDK's spec has no policy field, so create through gRPC.
-            Some(policy) => {
-                crate::ensure!(
-                    !self.spec.gpu && self.spec.service_exposures.is_empty(),
-                    "testkit doesn't create a sandbox with a policy and a GPU or service exposures"
-                );
-                let request = policy_create_request(self.spec, policy, self.handles.grpc.scope());
-                self.handles
-                    .grpc
-                    .client()
-                    .await?
-                    .create_sandbox(request)
-                    .await
-                    .context(format!("create sandbox {name}"))?;
-                self.handles
-                    .client
-                    .get_sandbox(&name)
-                    .await
-                    .context(format!("get sandbox {name}"))?
-                    .id
-            }
+        let id = if self.policy.is_none() && self.driver_config.is_none() {
+            self.handles
+                .client
+                .create_sandbox(self.spec)
+                .await
+                .context(format!("create sandbox {name}"))?
+                .id
+        } else {
+            // The SDK's spec has no policy or driver config, so create
+            // through gRPC.
+            crate::ensure!(
+                !self.spec.gpu && self.spec.service_exposures.is_empty(),
+                "testkit doesn't create a sandbox with a policy or driver config and a GPU or service exposures"
+            );
+            let driver_config = self.driver_config.map(driver_config_struct).transpose()?;
+            let request = grpc_create_request(
+                self.spec,
+                self.policy,
+                driver_config,
+                self.handles.grpc.scope(),
+            );
+            self.handles
+                .grpc
+                .client()
+                .await?
+                .create_sandbox(request)
+                .await
+                .context(format!("create sandbox {name}"))?;
+            self.handles
+                .client
+                .get_sandbox(&name)
+                .await
+                .context(format!("get sandbox {name}"))?
+                .id
         };
         Ok(Sandbox {
             handles: self.handles,
@@ -385,15 +560,28 @@ impl SandboxBuilder {
     }
 }
 
-/// The gRPC request for a sandbox created from `spec` with `policy`, built
-/// as the SDK builds one from `spec` alone. The spec is destructured without
-/// `..`, so a field added to the SDK's spec fails to compile here instead of
-/// being dropped. [`SandboxBuilder::create`] rejects a GPU or service
-/// exposures before calling this. A policy field on the SDK's spec would
-/// replace this (#5410).
-fn policy_create_request(
+/// `config` as the protobuf `Struct` the template carries. It must be a JSON
+/// object, keyed by driver name.
+fn driver_config_struct(config: serde_json::Value) -> Result<prost_types::Struct> {
+    let serde_json::Value::Object(fields) = config else {
+        return Err(Error::msg(format!(
+            "driver config must be a JSON object keyed by driver name; got {config}"
+        )));
+    };
+    openshell_core::proto_struct::json_object_to_struct(fields)
+        .map_err(|error| Error::msg(format!("driver config can't be represented: {error}")))
+}
+
+/// The gRPC request for a sandbox created from `spec` with `policy` and
+/// `driver_config`, built as the SDK builds one from `spec` alone. The spec
+/// is destructured without `..`, so a field added to the SDK's spec fails to
+/// compile here instead of being dropped. [`SandboxBuilder::create`] rejects
+/// a GPU or service exposures before calling this. Policy and driver config
+/// fields on the SDK's spec would replace this (#5410).
+fn grpc_create_request(
     spec: SandboxSpec,
-    policy: proto::SandboxPolicy,
+    policy: Option<proto::SandboxPolicy>,
+    driver_config: Option<prost_types::Struct>,
     workspace_scope: Option<proto::datamodel::v1::WorkspaceSelector>,
 ) -> proto::CreateSandboxRequest {
     let SandboxSpec {
@@ -414,14 +602,17 @@ fn policy_create_request(
         workspace_scope,
         spec: Some(proto::SandboxSpec {
             environment,
-            template: image.map(|image| proto::SandboxTemplate {
-                image,
-                ..proto::SandboxTemplate::default()
+            template: (image.is_some() || driver_config.is_some()).then(|| {
+                proto::SandboxTemplate {
+                    image: image.unwrap_or_default(),
+                    driver_config,
+                    ..proto::SandboxTemplate::default()
+                }
             }),
             providers,
             command,
             tty,
-            policy: Some(policy),
+            policy,
             restart_policy: proto::SandboxRestartPolicy::from(restart_policy) as i32,
             ..proto::SandboxSpec::default()
         }),
@@ -466,6 +657,19 @@ impl ExecOutput {
         Ok(self)
     }
 
+    /// The last line of stdout that parses as JSON, such as the result a
+    /// client script prints after its other output.
+    pub fn last_json(&self) -> Result<serde_json::Value> {
+        last_json_line(&self.stdout).ok_or_else(|| {
+            Error::msg(format!(
+                "{} printed no JSON line; stdout: {}; stderr: {}",
+                self.description,
+                self.stdout.trim(),
+                self.stderr.trim()
+            ))
+        })
+    }
+
     fn outcome(&self) -> Outcome<'_> {
         Outcome {
             what: &self.description,
@@ -476,9 +680,33 @@ impl ExecOutput {
     }
 }
 
+/// Only objects and arrays count, so a line that happens to parse, such as
+/// a number, isn't taken for the result.
+fn last_json_line(stdout: &str) -> Option<serde_json::Value> {
+    stdout.lines().rev().find_map(|line| {
+        serde_json::from_str(line.trim())
+            .ok()
+            .filter(|value: &serde_json::Value| value.is_object() || value.is_array())
+    })
+}
+
+/// A script's first line that isn't blank or a license header, which names
+/// it in reports instead of its full text.
+fn script_summary(script: &str) -> &str {
+    script
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with("# SPDX-"))
+        .unwrap_or_default()
+}
+
 impl Sandbox {
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    pub(crate) fn handles(&self) -> &Handles {
+        &self.handles
     }
 
     pub fn id(&self) -> &str {
@@ -582,6 +810,9 @@ impl Sandbox {
     /// The sandbox's effective policy and settings.
     pub async fn config(&self) -> Result<proto::GetSandboxConfigResponse> {
         let request = proto::GetSandboxConfigRequest {
+            supported_capabilities: vec![
+                openshell_core::extension_protocol::POLICY_CEDAR_V1.to_string(),
+            ],
             name: self.name.clone(),
             workspace_scope: self.handles.grpc.scope(),
         };
@@ -647,6 +878,49 @@ impl Sandbox {
             stdout: String::from_utf8_lossy(&result.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&result.stderr).into_owned(),
         })
+    }
+
+    /// Run `script` with `python3 -c` and `args`, as in a sandbox from
+    /// [`crate::python_image`]. Fails unless it exits 0. Read a JSON result
+    /// with [`ExecOutput::last_json`].
+    pub async fn run_python(&self, script: &str, args: &[&str]) -> Result<ExecOutput> {
+        let mut command = vec!["python3", "-c", script];
+        command.extend_from_slice(args);
+        let mut output = self.exec(command).await?;
+        output.description = format!(
+            "python3 script {:?} with {args:?} in sandbox {}",
+            script_summary(script),
+            self.name
+        );
+        let missing_python =
+            output.exit_code == 127 || output.stderr.contains("python3: not found");
+        output.success().map_err(|error| {
+            if missing_python {
+                error.context("the sandbox has no python3; create it from testkit::python_image()")
+            } else {
+                error
+            }
+        })
+    }
+
+    /// The sandbox's policy revisions, from `policy list --output json`.
+    pub async fn policy_revisions(&self) -> Result<serde_json::Value> {
+        self.handles
+            .cli
+            .run(["policy", "list", &self.name, "--output", "json"])
+            .await?
+            .success()?
+            .json()
+    }
+
+    /// The sandbox's active policy, from `policy get --full --output json`.
+    pub async fn active_policy(&self) -> Result<serde_json::Value> {
+        self.handles
+            .cli
+            .run(["policy", "get", &self.name, "--full", "--output", "json"])
+            .await?
+            .success()?
+            .json()
     }
 
     /// Run `command` every 250 ms until `ready` accepts its output, and return
@@ -784,6 +1058,22 @@ impl Context {
     }
 }
 
+/// The longest sandbox name the gateway accepts, the server's
+/// `MAX_ROUTABLE_NAME_LEN` in `crates/openshell-server/src/grpc/mod.rs`. With
+/// `test-<run-id>-`, a sandbox suffix can have at most 5 characters.
+pub const MAX_SANDBOX_NAME_LEN: usize = 19;
+
+/// Panic, at the test's call, on a sandbox name the gateway would reject, so
+/// the test fails with this message instead of the gateway's.
+#[track_caller]
+fn check_sandbox_name(name: &str) {
+    assert!(
+        name.len() <= MAX_SANDBOX_NAME_LEN,
+        "sandbox name {name:?} has {} characters; the gateway allows {MAX_SANDBOX_NAME_LEN}, so a suffix after `test-<run-id>-` can have at most 5",
+        name.len()
+    );
+}
+
 /// Short, lowercase, and DNS-label safe, so names work on every driver.
 fn generate_run_id() -> String {
     const ALPHABET: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
@@ -806,12 +1096,83 @@ mod tests {
         };
         let policy = crate::policy::base();
 
-        let spec = policy_create_request(spec, policy.clone(), None)
+        let spec = grpc_create_request(spec, Some(policy.clone()), None, None)
             .spec
             .expect("spec");
 
-        assert_eq!(spec.template.expect("template").image, "python:3");
+        let template = spec.template.expect("template");
+        assert_eq!(template.image, "python:3");
+        assert_eq!(template.driver_config, None);
         assert_eq!(spec.providers, ["provider"]);
         assert_eq!(spec.policy, Some(policy));
+    }
+
+    #[test]
+    fn grpc_create_request_carries_driver_config_without_an_image() {
+        let config = driver_config_struct(serde_json::json!({
+            "docker": { "mounts": [{ "type": "volume", "source": "data" }] }
+        }))
+        .expect("an object converts");
+
+        let spec = grpc_create_request(SandboxSpec::default(), None, Some(config.clone()), None)
+            .spec
+            .expect("spec");
+
+        let template = spec.template.expect("a template for the driver config");
+        assert_eq!(template.image, "", "an empty image selects the default");
+        assert_eq!(template.driver_config, Some(config));
+        assert_eq!(spec.policy, None);
+    }
+
+    #[test]
+    fn grpc_create_request_omits_an_empty_template() {
+        let spec = grpc_create_request(SandboxSpec::default(), None, None, None)
+            .spec
+            .expect("spec");
+        assert_eq!(spec.template, None);
+    }
+
+    #[test]
+    fn driver_config_must_be_an_object() {
+        let error = driver_config_struct(serde_json::json!(["docker"])).expect_err("an array");
+        assert!(
+            error.to_string().contains("keyed by driver name"),
+            "{error}"
+        );
+    }
+
+    fn gateway_info(drivers: &[(&str, &str)]) -> proto::GetGatewayInfoResponse {
+        proto::GetGatewayInfoResponse {
+            compute_drivers: drivers
+                .iter()
+                .map(|(name, reported)| proto::ComputeDriverInfo {
+                    name: (*name).to_string(),
+                    capabilities: Some(proto::ComputeDriverCapabilities {
+                        driver_name: (*reported).to_string(),
+                        ..proto::ComputeDriverCapabilities::default()
+                    }),
+                })
+                .collect(),
+            ..proto::GetGatewayInfoResponse::default()
+        }
+    }
+
+    #[test]
+    fn compute_driver_is_the_single_agreeing_driver() {
+        assert_eq!(
+            single_compute_driver(&gateway_info(&[("docker", "docker")])).expect("one driver"),
+            "docker"
+        );
+        for drivers in [
+            &[][..],
+            &[("docker", "podman")][..],
+            &[("", "")][..],
+            &[("docker", "docker"), ("podman", "podman")][..],
+        ] {
+            assert!(
+                single_compute_driver(&gateway_info(drivers)).is_err(),
+                "{drivers:?} should fail"
+            );
+        }
     }
 }

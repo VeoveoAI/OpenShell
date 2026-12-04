@@ -49,7 +49,7 @@ fn startup_error_log_tails_fit_grpc_header_budget() {
     assert!(format_log_tail("").is_empty());
 }
 
-fn test_launch_authentication() -> Vec<u8> {
+pub fn test_launch_authentication() -> Vec<u8> {
     serde_json::to_vec(&SandboxLaunchAuthentication {
         supervisor: SupervisorAuthBundle {
             session_id: openshell_core::SandboxSessionId::new(),
@@ -207,7 +207,7 @@ async fn restart_rotates_bootstrap_descriptor_and_provisioning_evidence_together
     fs::remove_dir_all(directory).unwrap();
 }
 
-fn test_sandbox() -> DriverSandbox {
+pub fn test_sandbox() -> DriverSandbox {
     // Mirrors the gateway-supplied request: the public `Sandbox` API no
     // longer carries `namespace`, so the gateway elides the field and the
     // driver must source it from its own runtime config.
@@ -329,7 +329,7 @@ fn gpu_resources(count: Option<u32>) -> ResourceRequirements {
     }
 }
 
-fn runtime_config() -> DockerDriverRuntimeConfig {
+pub fn runtime_config() -> DockerDriverRuntimeConfig {
     DockerDriverRuntimeConfig {
         // Existing lifecycle fixtures exercise the explicitly opted-out contract.
         allow_driver_config: true,
@@ -361,8 +361,10 @@ fn runtime_config() -> DockerDriverRuntimeConfig {
         },
         sandbox_pids_limit: openshell_core::config::default_sandbox_pids_limit(),
         enable_bind_mounts: false,
+        workspace_storage: workspace::Storage::WritableLayer,
         upstream_proxy: UpstreamProxyConfig::default(),
         proxy_ca_bundle: None,
+        ipv6_egress: SupervisorIpv6EgressConfig::default(),
         provider_spiffe_workload_api_socket: None,
         app_armor_profile: Some(AppArmorProfile::Unconfined),
         network_trust: None,
@@ -531,7 +533,7 @@ fn sandbox_driver_config_cannot_override_proxy_ca_bundle() {
     assert!(error.message().contains("proxy_ca_bundle"), "{error}");
 }
 
-fn test_workload_identity() -> ResolvedWorkloadIdentity {
+pub fn test_workload_identity() -> ResolvedWorkloadIdentity {
     ResolvedWorkloadIdentity::new(
         1234,
         1235,
@@ -565,159 +567,7 @@ fn inspected_volume(driver: &str, options: HashMap<String, String>) -> bollard::
     }
 }
 
-#[test]
-fn persistent_workspace_ownership_refuses_foreign_or_nonlocal_backing() {
-    let config = runtime_config();
-    let mut owned = inspected_volume("local", HashMap::new());
-    owned.name = docker_workspace_volume_name_by_id("workspace-owner", &config);
-    owned.labels = docker_workspace_volume_labels("workspace-owner", &config);
-    assert!(validate_docker_workspace_volume(&owned, "workspace-owner", &config).is_ok());
-    for label in owned.labels.keys() {
-        let mut changed = owned.clone();
-        changed.labels.insert(label.clone(), "foreign".into());
-        assert_eq!(
-            validate_docker_workspace_volume(&changed, "workspace-owner", &config)
-                .unwrap_err()
-                .code(),
-            tonic::Code::FailedPrecondition
-        );
-    }
-    for (driver, options) in [
-        ("nfs", HashMap::new()),
-        ("local", HashMap::from([("device".into(), "/host".into())])),
-    ] {
-        let changed = bollard::models::Volume {
-            driver: driver.into(),
-            options,
-            ..owned.clone()
-        };
-        assert_eq!(
-            validate_docker_workspace_volume(&changed, "workspace-owner", &config)
-                .unwrap_err()
-                .code(),
-            tonic::Code::FailedPrecondition
-        );
-    }
-    assert!(validate_docker_workspace_volume(&owned, "different-sandbox", &config).is_err());
-    let other_namespace = DockerDriverRuntimeConfig {
-        sandbox_namespace: "other-namespace".into(),
-        ..config
-    };
-    assert!(validate_docker_workspace_volume(&owned, "workspace-owner", &other_namespace).is_err());
-}
-
-#[tokio::test]
-async fn persistent_workspace_verification_precedes_resource_admission_bypass() {
-    let mut config = runtime_config();
-    config.allow_driver_config = true;
-    config.resource_admission.enabled = false;
-    let driver = test_driver_with_config(config);
-    let container = serde_json::from_value(serde_json::json!({
-        "Config": {"Labels": {
-            (LABEL_PERSISTENT_WORKSPACE_ROOT): "/workspace",
-            (LABEL_SANDBOX_ID): "workspace-owner"
-        }}, "Mounts": []
-    }))
-    .unwrap();
-    assert_eq!(
-        driver
-            .admit_container_resources(&container)
-            .await
-            .unwrap_err()
-            .code(),
-        tonic::Code::FailedPrecondition
-    );
-}
-
-#[test]
-fn persistent_workspace_is_an_internal_mount_after_caller_mount_validation() {
-    let config = runtime_config();
-    let mut sandbox = test_sandbox();
-    sandbox
-        .spec
-        .as_mut()
-        .unwrap()
-        .template
-        .as_mut()
-        .unwrap()
-        .labels
-        .insert(
-            LABEL_PERSISTENT_WORKSPACE_ROOT.into(),
-            "/caller-forged".into(),
-        );
-    let metadata = DockerImageMetadata {
-        id: "sha256:immutable".into(),
-        user: "1234:1235".into(),
-        working_dir: "/workspace/project".into(),
-        volumes: vec![],
-    };
-    let mut selection = DockerSandboxDriverConfig {
-        persistent_workspace: true,
-        ..Default::default()
-    };
-    let body = build_container_create_body_for_image(
-        &sandbox,
-        &config,
-        &selection,
-        None,
-        &metadata,
-        &test_workload_identity(),
-    )
-    .unwrap();
-    assert_eq!(
-        body.labels
-            .unwrap()
-            .get(LABEL_PERSISTENT_WORKSPACE_ROOT)
-            .map(String::as_str),
-        Some("/workspace/project")
-    );
-    let mounts = body.host_config.unwrap().mounts.unwrap();
-    let mount = mounts
-        .iter()
-        .find(|mount| mount.target.as_deref() == Some("/workspace/project"))
-        .unwrap();
-    assert_eq!(
-        mount.source.as_deref(),
-        Some(docker_workspace_volume_name_by_id(&sandbox.id, &config).as_str())
-    );
-    assert_eq!(mount.read_only, Some(false));
-    assert_eq!(mount.volume_options.as_ref().unwrap().no_copy, Some(false));
-    selection.mounts = serde_json::from_value::<DockerSandboxDriverConfig>(
-        serde_json::json!({"mounts": [{"type": "tmpfs", "target": "/workspace"}]}),
-    )
-    .unwrap()
-    .mounts;
-    assert_eq!(
-        build_container_create_body_for_image(
-            &sandbox,
-            &config,
-            &selection,
-            None,
-            &metadata,
-            &test_workload_identity()
-        )
-        .unwrap_err()
-        .code(),
-        tonic::Code::FailedPrecondition
-    );
-    let ordinary = build_container_create_body_for_image(
-        &sandbox,
-        &config,
-        &DockerSandboxDriverConfig::default(),
-        None,
-        &metadata,
-        &test_workload_identity(),
-    )
-    .unwrap();
-    assert!(
-        !ordinary
-            .labels
-            .unwrap()
-            .contains_key(LABEL_PERSISTENT_WORKSPACE_ROOT)
-    );
-}
-
-fn test_driver_with_config(config: DockerDriverRuntimeConfig) -> DockerComputeDriver {
+pub fn test_driver_with_config(config: DockerDriverRuntimeConfig) -> DockerComputeDriver {
     let wsl_all_gpu_fallback_enabled = config.gpu.wsl_all_gpu_fallback_enabled;
     DockerComputeDriver {
         docker: Arc::new(
@@ -734,6 +584,7 @@ fn test_driver_with_config(config: DockerDriverRuntimeConfig) -> DockerComputeDr
         lifecycle_event_fences: DockerLifecycleEventFences::default(),
         control_processes: Arc::new(Mutex::new(HashMap::new())),
         runtime_failures: Arc::new(Mutex::new(HashMap::new())),
+        image_update_gates: Arc::new(image_update::Gates::default()),
     }
 }
 
@@ -844,113 +695,6 @@ async fn live_docker_resource_admission_checks_native_volume_labels() {
             .unwrap();
         assert_eq!(results, vec![approved; 2]);
     }
-}
-
-#[tokio::test]
-#[ignore = "requires local Docker and OPENSHELL_DOCKER_WORKSPACE_TEST_IMAGE built from tests/fixtures/persistent-workspace.Dockerfile; never pulls"]
-async fn live_docker_persistent_workspace_survives_recreation_and_gc_until_explicit_delete() {
-    let image = std::env::var("OPENSHELL_DOCKER_WORKSPACE_TEST_IMAGE")
-        .expect("supply the immutable ID of the already-cached non-root workspace fixture image");
-    assert!(image.starts_with("sha256:"));
-    let temporary = TempDir::new().unwrap();
-    let suffix = temporary.path().file_name().unwrap().to_str().unwrap();
-    let mut config = runtime_config();
-    config.sandbox_namespace = format!("workspace-fixture-{suffix}");
-    config.image_pull_policy = ImagePullPolicy::Never;
-    let mut driver = test_driver_with_config(config);
-    driver.docker = Arc::new(Docker::connect_with_local_defaults().unwrap());
-    let mut sandbox = test_sandbox();
-    sandbox.id = format!("workspace-fixture-{suffix}");
-    sandbox.name = sandbox.id.clone();
-    let volume = docker_workspace_volume_name_by_id(&sandbox.id, &driver.config);
-    assert!(
-        matches!(driver.docker.inspect_volume(&volume).await, Err(error) if is_not_found_error(&error))
-    );
-    let mut containers = Vec::new();
-    let result: Result<(), Status> = async {
-        let metadata = driver.ensure_image_available(&sandbox.id, &image).await?;
-        if metadata.user != "1000:1000" || metadata.working_dir != "/workspace/project" {
-            return Err(Status::failed_precondition("use the non-root seeded workspace fixture image"));
-        }
-        let identity = ResolvedWorkloadIdentity::new(1000, 1000, vec![], "image".to_string(), metadata.id.clone())
-            .map_err(|error| Status::failed_precondition(error.to_string()))?;
-        let selection = DockerSandboxDriverConfig { persistent_workspace: true, ..Default::default() };
-        for (step, command) in [
-            ("first", concat!(
-                r#"test "$(id -u)" = 1000 && "#,
-                r#"test "$(stat -c %u /workspace/project)" = 1000 && "#,
-                r#"test "$(cat /workspace/project/image-seed)" = image-seed && "#,
-                "printf user-data > /workspace/project/retained",
-            )),
-            ("recreated", concat!(
-                r#"test "$(id -u)" = 1000 && "#,
-                r#"test "$(stat -c %u /workspace/project)" = 1000 && "#,
-                r#"test "$(cat /workspace/project/image-seed)" = image-seed && "#,
-                r#"test "$(cat /workspace/project/retained)" = user-data"#,
-            )),
-        ] {
-            ensure_docker_workspace_volume(&driver.docker, &sandbox.id, &driver.config).await?;
-            let mut body = build_container_create_body_for_image(&sandbox, &driver.config, &selection, None, &metadata, &identity)?;
-            let host = body.host_config.as_mut().unwrap();
-            host.binds = None;
-            host.mounts.as_mut().unwrap().retain(|mount| mount.target.as_deref() == Some("/workspace/project"));
-            // The fixture omits runtime mounts and runs a shell; workspace construction and admission stay native.
-            body.entrypoint = Some(vec!["/bin/sh".into(), "-c".into()]);
-            body.cmd = Some(vec![command.into()]);
-            let container = driver.docker.create_container(Some(CreateContainerOptionsBuilder::default()
-                .name(&format!("openshell-workspace-{suffix}-{step}")).build()), body).await
-                .map_err(|error| internal_status("create workspace fixture container", error))?;
-            containers.push(container.id.clone());
-            driver.docker.start_container(&container.id, None::<bollard::query_parameters::StartContainerOptions>).await
-                .map_err(|error| internal_status("start workspace fixture container", error))?;
-            let inspected = driver.docker.inspect_container(&container.id, None).await
-                .map_err(|error| internal_status("inspect workspace fixture container", error))?;
-            driver.admit_container_resources(&inspected).await?;
-            let finished = tokio::time::timeout(Duration::from_secs(20), async {
-                driver.docker.wait_container(&container.id, None::<bollard::query_parameters::WaitContainerOptions>).next().await
-            }).await.map_err(|_| Status::deadline_exceeded("workspace fixture command did not finish"))?
-                .ok_or_else(|| Status::internal("workspace fixture wait ended without status"))?
-                .map_err(|error| internal_status("wait for workspace fixture command", error))?;
-            if finished.status_code != 0 {
-                return Err(Status::internal("workspace fixture copy-up, ownership or retained data check failed"));
-            }
-            if step == "first" {
-                driver.docker.remove_container(&container.id, Some(RemoveContainerOptionsBuilder::default().force(true).build())).await
-                    .map_err(|error| internal_status("remove first workspace fixture container", error))?;
-                driver.reconcile_runtime_resources_at_startup().await?;
-                let retained = driver.docker.inspect_volume(&volume).await
-                    .map_err(|error| internal_status("inspect workspace after container-absence GC", error))?;
-                validate_docker_workspace_volume(&retained, &sandbox.id, &driver.config)?;
-            }
-        }
-        if !driver.delete_sandbox_inner(&sandbox.id, &sandbox.name).await? {
-            return Err(Status::internal("explicit sandbox Delete did not remove retained workspace"));
-        }
-        if !matches!(driver.docker.inspect_volume(&volume).await, Err(error) if is_not_found_error(&error)) {
-            return Err(Status::internal("explicit sandbox Delete retained its workspace volume"));
-        }
-        ensure_docker_workspace_volume(&driver.docker, &sandbox.id, &driver.config).await?;
-        if !driver.delete_sandbox_inner(&sandbox.id, "").await?
-            || !matches!(driver.docker.inspect_volume(&volume).await, Err(error) if is_not_found_error(&error))
-        {
-            return Err(Status::internal("explicit sandbox Delete must also remove an owned workspace without a container"));
-        }
-        Ok(())
-    }.await;
-    // IDs came from this test's successful creates; volume cleanup verifies native ownership.
-    for container in containers {
-        let _ = driver
-            .docker
-            .remove_container(
-                &container,
-                Some(RemoveContainerOptionsBuilder::default().force(true).build()),
-            )
-            .await;
-    }
-    remove_docker_workspace_volume_by_id(&driver.docker, &sandbox.id, &driver.config)
-        .await
-        .unwrap();
-    result.unwrap();
 }
 
 type TestDriverClient =
@@ -1754,6 +1498,37 @@ fn repository_e2e_docker_configuration_uses_the_supported_schema() {
 
     assert_eq!(config.image_pull_policy, ImagePullPolicy::IfNotPresent);
     assert_eq!(config.sandbox_label, "openshell-e2e");
+}
+
+#[test]
+fn docker_config_passes_ipv6_egress_settings_to_the_supervisor() {
+    let config: DockerComputeConfig = toml::from_str(
+        r#"
+https_proxy = "http://proxy.example:3128"
+policy_dns_ipv6_egress = "enabled"
+nat64_prefixes = ["2001:db8:64::/96"]
+"#,
+    )
+    .expect("Docker driver config parses");
+    assert_eq!(
+        config.upstream_proxy.https_proxy.as_deref(),
+        Some("http://proxy.example:3128")
+    );
+    assert_eq!(
+        config.ipv6_egress.supervisor_args(),
+        [
+            "--policy-dns-ipv6-egress",
+            "enabled",
+            "--nat64-prefix",
+            "2001:db8:64::/96"
+        ]
+    );
+    let bind: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+    config.validate_configuration(bind).unwrap();
+
+    let invalid: DockerComputeConfig =
+        toml::from_str(r#"nat64_prefixes = ["2001:db8::/80"]"#).unwrap();
+    assert!(invalid.validate_configuration(bind).is_err());
 }
 
 #[test]
@@ -2879,6 +2654,56 @@ fn managed_container_label_filters_include_gateway_namespace() {
         "{LABEL_ISOLATION_ROLE}={LABEL_ISOLATION_ROLE_SANDBOX}"
     )));
     assert!(labels.contains(&format!("{LABEL_SANDBOX_ID}=sbx-123")));
+}
+
+#[test]
+fn persistent_workspace_config_defaults_off_and_round_trips() {
+    let default: DockerComputeConfig = toml::from_str("").unwrap();
+    assert!(!default.persist_workspace);
+    let enabled: DockerComputeConfig = toml::from_str("persist_workspace = true").unwrap();
+    assert!(enabled.persist_workspace);
+    let saved = toml::to_string(&enabled).unwrap();
+    assert!(
+        toml::from_str::<DockerComputeConfig>(&saved)
+            .unwrap()
+            .persist_workspace
+    );
+}
+
+#[test]
+fn persistent_workspace_create_mounts_only_the_owned_default_workspace() {
+    let sandbox = test_sandbox();
+    let mut config = runtime_config();
+    let old = build_container_create_body(&sandbox, &config).unwrap();
+    assert!(
+        old.host_config
+            .unwrap()
+            .mounts
+            .unwrap()
+            .iter()
+            .all(|mount| mount.target.as_deref() != Some("/sandbox"))
+    );
+    config.workspace_storage = workspace::Storage::Persistent;
+    let body = build_container_create_body(&sandbox, &config).unwrap();
+    let mounts = body.host_config.unwrap().mounts.unwrap();
+    let mounts = mounts
+        .iter()
+        .filter(|mount| mount.target.as_deref() == Some("/sandbox"))
+        .collect::<Vec<_>>();
+    assert_eq!(mounts.len(), 1);
+    assert_eq!(mounts[0].typ, Some(MountTypeEnum::VOLUME));
+    assert_eq!(mounts[0].read_only, Some(false));
+    assert_eq!(
+        mounts[0].volume_options.as_ref().unwrap().no_copy,
+        Some(true)
+    );
+    assert!(
+        mounts[0]
+            .source
+            .as_ref()
+            .unwrap()
+            .starts_with("openshell-workspace-")
+    );
 }
 
 #[test]
@@ -4045,6 +3870,50 @@ fn build_container_create_body_limits_writable_runtime_storage_to_supervisor_ca(
 }
 
 #[test]
+fn legacy_workspace_template_labels_are_preserved() {
+    let mut sandbox = test_sandbox();
+    let labels = &mut sandbox
+        .spec
+        .as_mut()
+        .unwrap()
+        .template
+        .as_mut()
+        .unwrap()
+        .labels;
+    labels.insert(
+        "openshell.ai/workspace-storage".into(),
+        "caller-layout".into(),
+    );
+    labels.insert(
+        "openshell.ai/workspace-volume-identity".into(),
+        "caller-identity".into(),
+    );
+    labels.insert(
+        "openshell.ai/docker-workspace-storage".into(),
+        "caller-value".into(),
+    );
+    labels.insert(
+        "openshell.ai/docker-workspace-volume-identity".into(),
+        "not-json".into(),
+    );
+    let expected = labels.clone();
+    for storage in [
+        workspace::Storage::WritableLayer,
+        workspace::Storage::Persistent,
+    ] {
+        let mut config = runtime_config();
+        config.workspace_storage = storage;
+        let labels = build_container_create_body(&sandbox, &config)
+            .unwrap()
+            .labels
+            .unwrap();
+        for (key, value) in &expected {
+            assert_eq!(labels.get(key), Some(value));
+        }
+    }
+}
+
+#[test]
 fn build_container_create_body_uses_runtime_namespace_label() {
     // Regression test: the namespace label must come from the driver's
     // runtime config, not from `DriverSandbox.namespace`. The gateway
@@ -4427,10 +4296,10 @@ fn docker_guest_tls_paths_allows_plain_http_without_tls_flags() {
 }
 
 #[test]
-fn default_docker_supervisor_image_uses_nvidia_ghcr_repo() {
+fn default_docker_supervisor_image_uses_quay_repo() {
     let image = openshell_core::config::default_supervisor_image();
     assert!(
-        image.starts_with("ghcr.io/nvidia/openshell/supervisor:"),
+        image.starts_with("quay.io/ai-openshell/supervisor:"),
         "unexpected default image reference: {image}",
     );
 }
@@ -4463,19 +4332,19 @@ fn docker_supervisor_image_tag_sanitizes_build_metadata_for_docker() {
 #[test]
 fn docker_supervisor_image_refreshes_mutable_tags_only() {
     assert!(supervisor_image_should_refresh(
-        "ghcr.io/nvidia/openshell/supervisor:dev"
+        "quay.io/ai-openshell/supervisor:dev"
     ));
     assert!(supervisor_image_should_refresh(
-        "ghcr.io/nvidia/openshell/supervisor:latest"
+        "quay.io/ai-openshell/supervisor:latest"
     ));
     assert!(supervisor_image_should_refresh(
-        "ghcr.io/nvidia/openshell/supervisor"
+        "quay.io/ai-openshell/supervisor"
     ));
     assert!(!supervisor_image_should_refresh(
-        "ghcr.io/nvidia/openshell/supervisor:0.0.47-dev.13-g57b71c68f"
+        "quay.io/ai-openshell/supervisor:0.0.47-dev.13-g57b71c68f"
     ));
     assert!(!supervisor_image_should_refresh(
-        "ghcr.io/nvidia/openshell/supervisor@sha256:abc123"
+        "quay.io/ai-openshell/supervisor@sha256:abc123"
     ));
 }
 

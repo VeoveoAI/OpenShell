@@ -23,8 +23,13 @@ use crate::l7::middleware::{
 use crate::l7::provider::{L7Provider, RelayOutcome};
 use crate::l7::rest::WebSocketExtensionMode;
 use crate::l7::{EndpointObserver, EnforcementMode, L7EndpointConfig, L7Protocol, L7RequestInfo};
-use crate::opa::{PolicyGenerationGuard, TunnelPolicyEngine};
+// Test fixtures in child modules build the engine their tunnels pin to.
+#[cfg(test)]
+use crate::policy_engine::PolicyEngine;
+use crate::policy_engine::{PassthroughMiddleware, TunnelPolicyEngine};
+use crate::policy_types::PolicyGenerationGuard;
 use crate::telemetry::egress_emit;
+use futures::FutureExt;
 use miette::{IntoDiagnostic, Result, miette};
 use openshell_core::activity::{ActivitySender, try_record_activity};
 use openshell_core::endpoint_status::{EndpointObservationSender, EndpointResult};
@@ -37,19 +42,21 @@ use openshell_ocsf::{
 use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::sync::Arc;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tracing::{debug, warn};
 
 #[cfg(test)]
 pub(crate) mod correlation_dispatch_tests;
 #[cfg(test)]
 mod token_grant_ownership_tests;
+#[cfg(test)]
+mod upstream_close_tests;
 
 const CONNECTION_READ_AHEAD_BYTES: usize = 8 * 1024;
 
 /// Context for L7 request policy evaluation.
 #[derive(Clone)]
-#[cfg_attr(test, derive(Default))]
+#[cfg_attr(any(test, feature = "test-support"), derive(Default))]
 pub struct L7EvalContext {
     /// Host from the CONNECT request.
     pub host: String,
@@ -97,6 +104,17 @@ pub struct L7EvalContext {
 }
 
 impl L7EvalContext {
+    pub fn policy_context(&self) -> openshell_policy_runtime_interface::L7PolicyContext {
+        openshell_policy_runtime_interface::L7PolicyContext {
+            host: self.host.clone(),
+            port: self.port,
+            policy_name: self.policy_name.clone(),
+            binary_path: self.binary_path.clone(),
+            ancestors: self.ancestors.clone(),
+            cmdline_paths: self.cmdline_paths.clone(),
+        }
+    }
+
     /// Whether the inspected transport is plaintext rather than TLS-terminated.
     fn is_plaintext(&self) -> bool {
         self.request_default_port == Some(80)
@@ -243,7 +261,9 @@ pub(crate) async fn prepare_inspected_request(
             &owners,
             request_id,
             observation_context.filter(|context| {
-                context.matches_config(&config.policy_hash, Some(snapshot.revision))
+                let policy_hash =
+                    crate::l7::observation_policy_hash(config, Some(engine.generation_guard()));
+                context.matches_config(&policy_hash, Some(snapshot.revision))
             }),
             correlation,
         )
@@ -950,6 +970,7 @@ where
         client,
         upstream,
         crate::l7::rest::RelayRequestOptions {
+            request_id: Some(request_id),
             resolver: ctx.secret_resolver.as_deref(),
             body_classifier: ctx.body_classifier.as_deref(),
             mcp_request_validation: (config.protocol == L7Protocol::Mcp).then_some(
@@ -1018,6 +1039,62 @@ where
     .await
 }
 
+fn build_upstream_http_failure_event(
+    ctx: &L7EvalContext,
+    method: &str,
+    request_id: Option<&str>,
+    response_code: Option<u16>,
+) -> openshell_ocsf::OcsfEvent {
+    let mut event = HttpActivityBuilder::new(openshell_ocsf::ctx::ctx())
+        .activity(ActivityId::for_http_method(method))
+        .http_request(method_only_request(method))
+        .action(ActionId::Allowed)
+        .disposition(DispositionId::Allowed)
+        .severity(SeverityId::Low)
+        .status(StatusId::Failure)
+        .dst_endpoint(Endpoint::from_domain(&ctx.host, ctx.port))
+        .message("HTTP upstream connection closed or failed")
+        .status_detail("upstream_http_transport_failure");
+    if let Some(request_id) = request_id {
+        event = event.unmapped("request_id", request_id);
+    }
+    if let Some(code) = response_code {
+        event = event.http_response(openshell_ocsf::HttpResponse { code });
+    }
+    event.build()
+}
+
+pub(crate) async fn handle_upstream_http_error<C, U>(
+    client: &mut C,
+    upstream: &mut U,
+    ctx: &L7EvalContext,
+    method: &str,
+    request_id: Option<&str>,
+    error: &crate::l7::rest::UpstreamHttpError,
+) -> Result<()>
+where
+    C: AsyncWrite + Unpin,
+    U: AsyncWrite + Unpin,
+{
+    debug!(error = ?error, "HTTP upstream transport failure");
+    let _ = upstream.shutdown().await;
+    // An unanswered request may already have executed. Never replay it or
+    // append a new status after the client stream accepted response bytes.
+    let delivery = if error.response_started {
+        Ok(())
+    } else {
+        write_bad_gateway_response(client, request_id).await
+    };
+    let response_code = (!error.response_started && delivery.is_ok()).then_some(502);
+    egress_emit!(build_upstream_http_failure_event(
+        ctx,
+        method,
+        request_id,
+        response_code
+    ));
+    delivery
+}
+
 #[derive(Clone, Copy, Default)]
 struct RelayHttpInstrumentation<'a> {
     observer: Option<&'a EndpointObserver>,
@@ -1073,20 +1150,44 @@ where
         observer,
         correlation,
     } = instrumentation;
-    match Box::pin(
-        crate::l7::rest::relay_http_request_with_body_guarded_observed_correlated(
-            request,
-            client,
-            upstream,
-            options,
-            live_body,
-            response_middleware,
-            observer,
-            correlation,
-        ),
-    )
-    .await
+    // The ready request has passed policy evaluation, but data sent before
+    // forwarding it cannot be treated as its response.
+    let mut byte = [0_u8; 1];
+    let probe_error = match upstream
+        .read(&mut byte)
+        .now_or_never()
+        .map(IntoDiagnostic::into_diagnostic)
     {
+        Some(Ok(1..)) => Some(miette!(
+            "HTTP upstream sent unsolicited data before the request"
+        )),
+        Some(Err(error)) => Some(error),
+        _ => None,
+    };
+    let result = if let Some(source) = probe_error {
+        if let Some(observer) = observer {
+            observer.observe(EndpointResult::TransportFailed);
+        }
+        Err(miette::Report::new(crate::l7::rest::UpstreamHttpError {
+            response_started: false,
+            source,
+        }))
+    } else {
+        Box::pin(
+            crate::l7::rest::relay_http_request_with_body_guarded_observed_correlated(
+                request,
+                client,
+                upstream,
+                options,
+                live_body,
+                response_middleware,
+                observer,
+                correlation,
+            ),
+        )
+        .await
+    };
+    match result {
         Ok(outcome) => Ok(Some(outcome)),
         Err(report) => {
             if let Some(failure) = report.downcast_ref::<crate::l7::rest::LiveRequestFailure>() {
@@ -1095,7 +1196,30 @@ where
                     .await?;
                 return Ok(None);
             }
-            if let Some(error) = report.downcast_ref::<secrets::body::BodyCredentialError>() {
+            if let Some(error) = report.downcast_ref::<crate::l7::rest::UpstreamHttpError>() {
+                if let Some(correlation) = correlation {
+                    correlation.record_failure(
+                        HttpOutcome::UpstreamError,
+                        "upstream_http_transport_failure",
+                    );
+                }
+                handle_upstream_http_error(
+                    client,
+                    upstream,
+                    ctx,
+                    &request.action,
+                    options.request_id,
+                    error,
+                )
+                .await?;
+                if !error.response_started
+                    && let Some(correlation) = correlation
+                {
+                    correlation.record_response_status(502);
+                }
+                Ok(Some(RelayOutcome::Consumed))
+            } else if let Some(error) = report.downcast_ref::<secrets::body::BodyCredentialError>()
+            {
                 // Body classification includes credentials for other destinations,
                 // so denial does not establish that this endpoint lacks credentials.
                 // Record the local decision before cleanup or client I/O can fail.
@@ -1596,31 +1720,45 @@ where
             return Ok(());
         }
 
+        // Wait for a request before capturing its observation authority. A
+        // keep-alive connection can follow an unrelated reload while idle;
+        // partial headers and bodies must still retain the captured epoch.
+        let ready = parse_next_http_request(
+            async { Ok((!client.fill_buf().await.into_diagnostic()?.is_empty()).then_some(())) },
+            upstream,
+            ctx,
+        )
+        .await?;
+        if ready.is_none() || close_if_stale(engine.generation_guard(), ctx) {
+            return Ok(());
+        }
+
         // Pin observation authority before parsing can await or a later
         // provider lookup can select state from another installation.
         let observation_context = ctx
             .endpoint_observation_tx
             .as_ref()
             .and_then(EndpointObservationSender::capture);
-        let mut req = match provider.parse_request(client).await {
-            Ok(Some(req)) => req,
-            Ok(None) => return Ok(()),
-            Err(e) => {
-                if is_benign_connection_error(&e) {
-                    debug!(
-                        host = %ctx.host,
-                        port = ctx.port,
-                        error = %e,
-                        "L7 route-selected connection closed"
-                    );
-                } else {
-                    let detail =
-                        parse_rejection_detail(&e.to_string(), ParseRejectionMode::L7Endpoint);
-                    emit_parse_rejection(ctx, &detail, "l7");
+        let mut req =
+            match parse_next_http_request(provider.parse_request(client), upstream, ctx).await {
+                Ok(Some(req)) => req,
+                Ok(None) => return Ok(()),
+                Err(e) => {
+                    if is_benign_connection_error(&e) {
+                        debug!(
+                            host = %ctx.host,
+                            port = ctx.port,
+                            error = %e,
+                            "L7 route-selected connection closed"
+                        );
+                    } else {
+                        let detail =
+                            parse_rejection_detail(&e.to_string(), ParseRejectionMode::L7Endpoint);
+                        emit_parse_rejection(ctx, &detail, "l7");
+                    }
+                    return Ok(());
                 }
-                return Ok(());
-            }
-        };
+            };
         let correlation = RequestCorrelation::new(&req, ctx);
         let capture_error = |error| correlation.capture_error(error);
         if !request_authority_matches_endpoint(&req, ctx) {
@@ -2190,14 +2328,11 @@ where
     }
 }
 
-fn select_l7_config_for_path<'a>(
+pub(crate) fn select_l7_config_for_path<'a>(
     configs: &'a [L7EndpointConfig],
     path: &str,
 ) -> Option<&'a L7EndpointConfig> {
-    configs
-        .iter()
-        .filter(|config| config.matches_path(path))
-        .max_by_key(|config| config.path_specificity())
+    openshell_core::endpoint_path::select_most_specific(configs, path, |config| &config.path)
 }
 
 pub(super) fn emit_l7_request_log(
@@ -2628,9 +2763,10 @@ where
             .filter(|_| ctx.token_grant_resolver.is_some())
             .and_then(EndpointObservationSender::capture);
         // Parse one HTTP request from client
-        let req = match provider.parse_request(client).await {
+        let req = match parse_next_http_request(provider.parse_request(client), upstream, ctx).await
+        {
             Ok(Some(req)) => req,
-            Ok(None) => return Ok(()), // Client closed connection
+            Ok(None) => return Ok(()), // The HTTP connection is no longer reusable.
             Err(e) => {
                 if is_benign_connection_error(&e) {
                     debug!(
@@ -3160,8 +3296,21 @@ where
     C: AsyncRead + AsyncWrite + Unpin + Send,
     U: AsyncRead + AsyncWrite + Unpin + Send,
 {
+    let mut client_buffer =
+        tokio::io::BufReader::with_capacity(CONNECTION_READ_AHEAD_BYTES, client);
+    let client = &mut client_buffer;
     loop {
         if close_if_stale(engine.generation_guard(), ctx) {
+            return Ok(());
+        }
+
+        let ready = parse_next_http_request(
+            async { Ok((!client.fill_buf().await.into_diagnostic()?.is_empty()).then_some(())) },
+            upstream,
+            ctx,
+        )
+        .await?;
+        if ready.is_none() || close_if_stale(engine.generation_guard(), ctx) {
             return Ok(());
         }
 
@@ -3171,14 +3320,18 @@ where
             .endpoint_observation_tx
             .as_ref()
             .and_then(EndpointObservationSender::capture);
-        let parsed = match crate::l7::jsonrpc::parse_jsonrpc_http_request(
-            client,
-            config.json_rpc_max_body_bytes,
-            crate::l7::path::CanonicalizeOptions {
-                allow_encoded_slash: config.allow_encoded_slash,
-                ..Default::default()
-            },
-            crate::l7::jsonrpc::JsonRpcInspectionOptions::for_config(config),
+        let parsed = match parse_next_http_request(
+            Box::pin(crate::l7::jsonrpc::parse_jsonrpc_http_request(
+                client,
+                config.json_rpc_max_body_bytes,
+                crate::l7::path::CanonicalizeOptions {
+                    allow_encoded_slash: config.allow_encoded_slash,
+                    ..Default::default()
+                },
+                crate::l7::jsonrpc::JsonRpcInspectionOptions::for_config(config),
+            )),
+            upstream,
+            ctx,
         )
         .await
         {
@@ -3556,25 +3709,26 @@ where
         // Validate the head, including body framing, before deciding whether
         // this endpoint can inspect the requested protocol. Upgrade refusal
         // must not wait for a body or depend on its inspection size limit.
-        let mut req = match provider.parse_request(client).await {
-            Ok(Some(req)) => req,
-            Ok(None) => return Ok(()),
-            Err(e) => {
-                if is_benign_connection_error(&e) {
-                    debug!(
-                        host = %ctx.host,
-                        port = ctx.port,
-                        error = %e,
-                        "GraphQL L7 connection closed"
-                    );
-                } else {
-                    let detail =
-                        parse_rejection_detail(&e.to_string(), ParseRejectionMode::L7Endpoint);
-                    emit_parse_rejection(ctx, &detail, "l7-graphql");
+        let mut req =
+            match parse_next_http_request(provider.parse_request(client), upstream, ctx).await {
+                Ok(Some(req)) => req,
+                Ok(None) => return Ok(()),
+                Err(e) => {
+                    if is_benign_connection_error(&e) {
+                        debug!(
+                            host = %ctx.host,
+                            port = ctx.port,
+                            error = %e,
+                            "GraphQL L7 connection closed"
+                        );
+                    } else {
+                        let detail =
+                            parse_rejection_detail(&e.to_string(), ParseRejectionMode::L7Endpoint);
+                        emit_parse_rejection(ctx, &detail, "l7-graphql");
+                    }
+                    return Ok(());
                 }
-                return Ok(());
-            }
-        };
+            };
         let correlation = RequestCorrelation::new(&req, ctx);
         let capture_error = |error| correlation.capture_error(error);
 
@@ -4012,14 +4166,15 @@ pub fn evaluate_l7_request(
         && !jsonrpc.calls.is_empty()
     {
         if jsonrpc.has_response {
-            let (allowed, reason) = evaluate_l7_request_once(engine, ctx, request)?;
+            let (allowed, reason) = engine.evaluate_request(&ctx.policy_context(), request)?;
             if !allowed {
                 return Ok((false, reason));
             }
         }
         for call in &jsonrpc.calls {
             let item_request = jsonrpc_request_for_call(request, call);
-            let (allowed, reason) = evaluate_l7_request_once(engine, ctx, &item_request)?;
+            let (allowed, reason) =
+                engine.evaluate_request(&ctx.policy_context(), &item_request)?;
             if !allowed {
                 return Ok((false, reason));
             }
@@ -4027,7 +4182,7 @@ pub fn evaluate_l7_request(
         return Ok((true, String::new()));
     }
 
-    evaluate_l7_request_once(engine, ctx, request)
+    engine.evaluate_request(&ctx.policy_context(), request)
 }
 
 fn evaluate_jsonrpc_l7_request_for_log(
@@ -4037,7 +4192,7 @@ fn evaluate_jsonrpc_l7_request_for_log(
     jsonrpc: &crate::l7::jsonrpc::JsonRpcRequestInfo,
 ) -> Result<JsonRpcEvaluation> {
     if jsonrpc.has_response {
-        let (allowed, reason) = evaluate_l7_request_once(engine, ctx, request)?;
+        let (allowed, reason) = engine.evaluate_request(&ctx.policy_context(), request)?;
         if !allowed || !jsonrpc.is_batch || jsonrpc.calls.is_empty() {
             return Ok(JsonRpcEvaluation {
                 allowed,
@@ -4052,7 +4207,8 @@ fn evaluate_jsonrpc_l7_request_for_log(
         let mut first_denied_reason = None;
         for call in &jsonrpc.calls {
             let item_request = jsonrpc_request_for_call(request, call);
-            let (allowed, reason) = evaluate_l7_request_once(engine, ctx, &item_request)?;
+            let (allowed, reason) =
+                engine.evaluate_request(&ctx.policy_context(), &item_request)?;
             if !allowed {
                 if first_denied_reason.is_none() {
                     first_denied_reason = Some(reason);
@@ -4084,7 +4240,7 @@ fn evaluate_jsonrpc_l7_request_for_log(
         });
     }
 
-    let (allowed, reason) = evaluate_l7_request_once(engine, ctx, request)?;
+    let (allowed, reason) = engine.evaluate_request(&ctx.policy_context(), request)?;
     Ok(JsonRpcEvaluation {
         allowed,
         reason,
@@ -4270,32 +4426,12 @@ fn emit_transformed_body_decision(
     crate::l7::correlation::emit_request_events(correlation, [event]);
 }
 
-fn jsonrpc_policy_input(info: &crate::l7::jsonrpc::JsonRpcRequestInfo) -> serde_json::Value {
-    let call = if info.is_batch {
-        None
-    } else {
-        info.calls.first()
-    };
-    serde_json::json!({
-        "method": call.map(|call| call.method.as_str()),
-        "params": call.map(|call| &call.params),
-        "tool": call.and_then(|call| call.tool.as_deref()),
-        "mcp_method_classification": call
-            .and_then(|call| call.mcp_classification),
-        "receive_stream": info.receive_stream,
-        "has_response": info.has_response,
-        // Rust keeps the inspection failure kind typed. Rego's stable boundary is
-        // still the original diagnostic string or null.
-        "error": info
-            .error
-            .as_ref()
-            .map(crate::l7::jsonrpc::JsonRpcInspectionError::detail),
-    })
-}
+#[cfg(test)]
+use openshell_policy_runtime_interface::l7::jsonrpc_policy_input;
 
 /// A batch may be allowed by several endpoints, but one credential owner must
 /// admit every member before its token can authenticate the combined request.
-fn admitted_token_grant_owners(
+pub(crate) fn admitted_token_grant_owners(
     engine: &TunnelPolicyEngine,
     ctx: &L7EvalContext,
     request: &L7RequestInfo,
@@ -4331,88 +4467,63 @@ fn admitted_token_grant_owners_once(
     ctx: &L7EvalContext,
     request: &L7RequestInfo,
 ) -> Result<HashSet<String>> {
-    if engine.is_stale() {
-        return Err(miette!("policy changed before token grant selection"));
-    }
-    let mut engine = engine
-        .engine()
-        .lock()
-        .map_err(|_| miette!("OPA engine lock poisoned"))?;
-    crate::opa::set_regorus_input(&mut engine, l7_request_policy_input(ctx, request))?;
-    let owners = engine
-        .eval_rule("data.openshell.sandbox.allowed_token_grant_owners".into())
-        .map_err(|error| miette!("{error}"))?;
-    let regorus::Value::Array(owners) = owners else {
-        return Err(miette!("invalid credential owner admission result"));
-    };
-    owners
-        .iter()
-        .map(|owner| match owner {
-            regorus::Value::String(owner) => Ok(owner.to_string()),
-            _ => Err(miette!("invalid credential owner identity")),
-        })
-        .collect()
+    engine.admitted_token_grant_owners(&ctx.policy_context(), request)
 }
 
-fn l7_request_policy_input(ctx: &L7EvalContext, request: &L7RequestInfo) -> serde_json::Value {
-    serde_json::json!({
-        "network": { "host": ctx.host, "port": ctx.port },
-        "exec": {
-            "path": ctx.binary_path,
-            "ancestors": ctx.ancestors,
-            "cmdline_paths": ctx.cmdline_paths,
-        },
-        "request": {
-            "method": request.action,
-            "path": request.target,
-            "query_params": request.query_params.clone(),
-            "graphql": request.graphql.clone(),
-            "jsonrpc": request.jsonrpc.as_ref().map(jsonrpc_policy_input),
-        }
-    })
-}
-
-fn evaluate_l7_request_once(
-    engine: &TunnelPolicyEngine,
+/// Read a request while watching the otherwise idle upstream connection.
+///
+/// A closed upstream must not leave a live socket in the client's pool. If
+/// both sides are ready, finish the request first so a forwarding failure can
+/// produce an explicit HTTP error. If the upstream closes during partial
+/// headers, close without a reply: no complete request is available to answer.
+/// Ready requests are checked for unsolicited upstream data before forwarding.
+async fn parse_next_http_request<T, F, U>(
+    request: F,
+    upstream: &mut U,
     ctx: &L7EvalContext,
-    request: &L7RequestInfo,
-) -> Result<(bool, String)> {
-    if engine.is_stale() {
-        return Err(miette!(
-            "L7 tunnel policy generation is stale [captured_generation:{} current_generation:{}]",
-            engine.captured_generation(),
-            engine.current_generation(),
-        ));
-    }
-
-    let input = l7_request_policy_input(ctx, request);
-
-    let mut engine = engine
-        .engine()
-        .lock()
-        .map_err(|_| miette!("OPA engine lock poisoned"))?;
-
-    crate::opa::set_regorus_input(&mut engine, input)?;
-
-    let allowed = engine
-        .eval_rule("data.openshell.sandbox.allow_request".into())
-        .map_err(|e| miette!("{e}"))?;
-    let allowed = allowed == regorus::Value::from(true);
-
-    let reason = if allowed {
-        String::new()
-    } else {
-        let val = engine
-            .eval_rule("data.openshell.sandbox.request_deny_reason".into())
-            .map_err(|e| miette!("{e}"))?;
-        match val {
-            regorus::Value::String(s) => s.to_string(),
-            regorus::Value::Undefined => "request denied by policy".to_string(),
-            other => other.to_string(),
+) -> Result<Option<T>>
+where
+    F: Future<Output = Result<Option<T>>>,
+    U: AsyncRead + Unpin,
+{
+    let mut byte = [0u8; 1];
+    tokio::select! {
+        biased;
+        request = request => request,
+        result = upstream.read(&mut byte) => {
+            emit_idle_upstream_close(ctx, result);
+            Ok(None)
         }
-    };
+    }
+}
 
-    Ok((allowed, reason))
+fn emit_idle_upstream_close(ctx: &L7EvalContext, result: std::io::Result<usize>) {
+    let (detail, status, severity) = match result {
+        Ok(0) => {
+            debug!(host = %ctx.host, port = ctx.port, "HTTP upstream closed while idle");
+            return;
+        }
+        Ok(_) => (
+            "HTTP upstream sent unsolicited data while idle",
+            StatusId::Failure,
+            SeverityId::Low,
+        ),
+        Err(_) => (
+            "HTTP upstream failed while idle",
+            StatusId::Failure,
+            SeverityId::Low,
+        ),
+    };
+    let event = NetworkActivityBuilder::new(openshell_ocsf::ctx::ctx())
+        .activity(ActivityId::Close)
+        .action(ActionId::Allowed)
+        .disposition(DispositionId::Allowed)
+        .severity(severity)
+        .status(status)
+        .dst_endpoint(Endpoint::from_domain(&ctx.host, ctx.port))
+        .message(detail)
+        .build();
+    egress_emit!(event);
 }
 
 /// Relay HTTP traffic with credential injection only (no L7 OPA evaluation).
@@ -4420,12 +4531,15 @@ fn evaluate_l7_request_once(
 /// Used when TLS is auto-terminated but no L7 policy (`protocol` + `access`/`rules`)
 /// is configured. Parses HTTP requests minimally to rewrite credential
 /// placeholders and log requests for observability, then forwards everything.
+///
+/// `middleware`, when given, is where each request's middleware chain is
+/// selected from; see [`PassthroughMiddleware`].
 pub async fn relay_passthrough_with_credentials<C, U>(
     client: &mut C,
     upstream: &mut U,
     ctx: &L7EvalContext,
     generation_guard: &PolicyGenerationGuard,
-    middleware_engine: Option<&crate::opa::OpaEngine>,
+    middleware: Option<&PassthroughMiddleware<'_>>,
 ) -> Result<()>
 where
     C: AsyncRead + AsyncWrite + Unpin + Send,
@@ -4436,7 +4550,7 @@ where
         upstream,
         ctx,
         generation_guard,
-        middleware_engine,
+        middleware,
     ))
     .await
 }
@@ -4446,7 +4560,7 @@ async fn relay_passthrough_with_credentials_inner<C, U>(
     upstream: &mut U,
     ctx: &L7EvalContext,
     generation_guard: &PolicyGenerationGuard,
-    middleware_engine: Option<&crate::opa::OpaEngine>,
+    middleware: Option<&PassthroughMiddleware<'_>>,
 ) -> Result<()>
 where
     C: AsyncRead + AsyncWrite + Unpin + Send,
@@ -4469,22 +4583,24 @@ where
             .as_ref()
             .filter(|_| ctx.token_grant_resolver.is_some())
             .and_then(EndpointObservationSender::capture);
-        let middleware_selection = middleware_engine.map(|engine| {
-            engine.query_middleware_chain_with_generation(&middleware_network_input(ctx))
-        });
+        let mut middleware_selection =
+            middleware.map(|mw| mw.select(&middleware_network_input(ctx), generation_guard));
+        let selected_generation = generation_guard.captured_generation();
         let inspected = matches!(
             &middleware_selection,
-            Some(Ok((chain, _))) if !chain.is_empty()
+            Some(Ok(Some((chain, _)))) if !chain.is_empty()
         );
         // Read next request from client.
-        let parsed = if inspected {
-            provider.parse_request(client).await
-        } else {
-            provider.parse_uninspected_request(client).await
+        let parsed = async {
+            if inspected {
+                provider.parse_request(client).await
+            } else {
+                provider.parse_uninspected_request(client).await
+            }
         };
-        let req = match parsed {
+        let req = match parse_next_http_request(parsed, upstream, ctx).await {
             Ok(Some(req)) => req,
-            Ok(None) => break, // Client closed connection.
+            Ok(None) => break, // The HTTP connection is no longer reusable.
             Err(e) => {
                 if is_benign_connection_error(&e) {
                     break;
@@ -4510,6 +4626,19 @@ where
         }
         if close_if_stale(generation_guard, ctx) {
             return Ok(());
+        }
+
+        if generation_guard.captured_generation() != selected_generation
+            || matches!(&middleware_selection, Some(Ok(None)))
+        {
+            middleware_selection =
+                middleware.map(|mw| mw.select(&middleware_network_input(ctx), generation_guard));
+            // Parsing already used the original selection's inspection mode.
+            if let Some(Ok(Some((chain, _)))) = &middleware_selection
+                && chain.is_empty() == inspected
+            {
+                return Ok(());
+            }
         }
 
         request_count += 1;
@@ -4550,12 +4679,12 @@ where
         let request_id = correlation.request_id().to_string();
         let mut response_selection = None;
         let mut live_body = None;
-        let req = if let Some((engine, selection)) = middleware_engine.zip(middleware_selection) {
-            let (chain, generation) = selection.map_err(&capture_error)?;
-            if generation != generation_guard.captured_generation() {
+        let req = if let Some(selection) = middleware_selection {
+            // Stop if the tunnel's policy is stale or, for a live selection,
+            // the middleware changed between the selection and the check.
+            let Some((chain, runner)) = selection.map_err(&capture_error)? else {
                 return Ok(());
-            }
-            let runner = engine.middleware_runner().map_err(&capture_error)?;
+            };
             let exchange = crate::l7::middleware::HttpMiddlewareExchange::new(
                 request_id.clone(),
                 chain,
@@ -4704,6 +4833,7 @@ where
             client,
             upstream,
             crate::l7::rest::RelayRequestOptions {
+                request_id: Some(&request_id),
                 resolver,
                 credential_generation: credential_generation_guard(ctx),
                 generation_guard: Some(generation_guard),
@@ -4840,7 +4970,8 @@ mod trace_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::opa::{NetworkInput, OpaEngine};
+    use crate::opa::OpaEngine;
+    use crate::policy_types::NetworkInput;
     use crate::test_support::response_request_id;
     use openshell_core::proto::{StaticCredentialBinding, StaticCredentialEndpointBinding};
     use openshell_core::provider_credentials::ProviderCredentialState;
@@ -4972,7 +5103,7 @@ mod tests {
             receiver.recv().await,
             Some(EndpointStatusCommand::Reset { .. })
         ));
-        let value = regorus::Value::from_json_str(
+        let value = serde_json::from_str::<crate::policy_types::EndpointConfig>(
             r#"{"protocol":"mcp","mcp_versions":["2025-11-25"],"endpoint_id":"endpoint:v1:body-test","policy_hash":"policy","provider_credentialed":true}"#,
         )
         .expect("parse endpoint configuration");
@@ -10150,13 +10281,15 @@ network_policies:
             let subscriber = tracing_subscriber::registry().with(capture.clone());
             let (mut app, mut relay_client) = tokio::io::duplex(8192);
             let (mut relay_upstream, mut upstream) = tokio::io::duplex(8192);
+            let policy_engine = PolicyEngine::from(Arc::new(engine));
+            let passthrough = policy_engine.passthrough_middleware().unwrap();
             let relay = async move {
                 relay_passthrough_with_credentials(
                     &mut relay_client,
                     &mut relay_upstream,
                     &ctx,
                     &generation_guard,
-                    Some(&engine),
+                    Some(&passthrough),
                 )
                 .await
             }
@@ -10275,14 +10408,17 @@ network_policies:
 
         let (mut app, mut relay_client) = tokio::io::duplex(8192);
         let (mut relay_upstream, mut upstream) = tokio::io::duplex(8192);
-        let engine_task = Arc::clone(&engine);
+        let engine_task = PolicyEngine::from(Arc::clone(&engine));
         let relay = tokio::spawn(async move {
+            let middleware = engine_task
+                .passthrough_middleware()
+                .expect("passthrough middleware");
             relay_passthrough_with_credentials(
                 &mut relay_client,
                 &mut relay_upstream,
                 &ctx,
                 &generation_guard,
-                Some(engine_task.as_ref()),
+                Some(&middleware),
             )
             .await
         });
@@ -10378,13 +10514,17 @@ network_policies:
 
             let (mut app, mut relay_client) = tokio::io::duplex(8192);
             let (mut relay_upstream, mut upstream) = tokio::io::duplex(8192);
+            let engine_task = PolicyEngine::from(Arc::clone(&engine));
             let relay = tokio::spawn(async move {
+                let middleware = engine_task
+                    .passthrough_middleware()
+                    .expect("passthrough middleware");
                 relay_passthrough_with_credentials(
                     &mut relay_client,
                     &mut relay_upstream,
                     &ctx,
                     &generation_guard,
-                    Some(engine.as_ref()),
+                    Some(&middleware),
                 )
                 .await
             });
@@ -12493,6 +12633,157 @@ network_policies:
         drop(app);
         drop(upstream);
         let _ = tokio::time::timeout(std::time::Duration::from_secs(1), relay).await;
+    }
+
+    #[tokio::test]
+    async fn route_protocol_confines_rpc_calls_beside_broad_rest() {
+        for protocol in ["json-rpc", "mcp"] {
+            let rule = if protocol == "mcp" {
+                "{ method: tools/call, tool: read_status }"
+            } else {
+                "{ method: status.get }"
+            };
+            let yaml = format!(
+                r#"
+version: 1
+network_policies:
+  rest_api:
+    endpoints:
+      - host: "*.routes.test"
+        port: 8000
+        protocol: rest
+        enforcement: enforce
+        access: read-write
+    binaries: [{{ path: /usr/bin/python3 }}]
+  rpc_api:
+    endpoints:
+      - host: api.routes.test
+        port: 8000
+        path: /services/**
+        protocol: {protocol}
+        enforcement: enforce
+        rules: [{{ allow: {rule} }}]
+    binaries: [{{ path: /usr/bin/python3 }}]
+"#
+            );
+            for (path, body, expected) in [
+                (
+                    "/services",
+                    if protocol == "mcp" {
+                        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_status","arguments":{}}}"#
+                    } else {
+                        r#"{"jsonrpc":"2.0","id":1,"method":"status.get"}"#
+                    },
+                    "200 OK",
+                ),
+                (
+                    "/services/catalog",
+                    if protocol == "mcp" {
+                        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"write_status","arguments":{}}}"#
+                    } else {
+                        r#"{"jsonrpc":"2.0","id":2,"method":"status.set"}"#
+                    },
+                    "403 Forbidden",
+                ),
+                ("/public", "{}", "200 OK"),
+            ] {
+                let proto = openshell_policy::parse_sandbox_policy(&yaml).unwrap();
+                let engine = OpaEngine::from_proto(&proto).unwrap();
+                let input = NetworkInput {
+                    host: "api.routes.test".into(),
+                    port: 8000,
+                    binary_path: PathBuf::from("/usr/bin/python3"),
+                    binary_sha256: "unused".into(),
+                    ancestors: vec![],
+                    cmdline_paths: vec![],
+                };
+                let (endpoints, generation) = engine
+                    .query_endpoint_configs_with_generation(&input)
+                    .unwrap();
+                let configs = endpoints
+                    .iter()
+                    .filter_map(crate::l7::parse_l7_config)
+                    .collect::<Vec<_>>();
+                let tunnel_engine = engine.clone_engine_for_tunnel(generation).unwrap();
+                let ctx = L7EvalContext {
+                    host: input.host,
+                    port: 8000,
+                    request_default_port: Some(8000),
+                    policy_name: "rpc_api".into(),
+                    binary_path: "/usr/bin/python3".into(),
+                    ..Default::default()
+                };
+                let (mut app, mut client) = tokio::io::duplex(8192);
+                let (mut relay_upstream, mut upstream) = tokio::io::duplex(8192);
+                let relay = tokio::spawn(async move {
+                    relay_with_route_selection(
+                        &configs,
+                        tunnel_engine,
+                        &mut client,
+                        &mut relay_upstream,
+                        &ctx,
+                    )
+                    .await
+                });
+                // An accepting upstream makes a policy bypass produce a 200.
+                let server = tokio::spawn(async move {
+                    let mut received = Vec::new();
+                    let mut buffer = [0; 4096];
+                    loop {
+                        let n = upstream.read(&mut buffer).await.unwrap();
+                        if n == 0 {
+                            return received;
+                        }
+                        received.extend_from_slice(&buffer[..n]);
+                        if let Some(head) =
+                            received.windows(4).position(|window| window == b"\r\n\r\n")
+                        {
+                            let headers = std::str::from_utf8(&received[..head]).unwrap();
+                            let length = headers
+                                .lines()
+                                .find_map(|line| {
+                                    let (name, value) = line.split_once(':')?;
+                                    name.eq_ignore_ascii_case("content-length")
+                                        .then(|| value.trim().parse::<usize>().unwrap())
+                                })
+                                .unwrap();
+                            if received.len() >= head + 4 + length {
+                                upstream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+                                return received;
+                            }
+                        }
+                    }
+                });
+                app.write_all(format!(
+                    "POST {path} HTTP/1.1\r\nHost: api.routes.test:8000\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nMCP-Protocol-Version: 2025-11-25\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()
+                ).as_bytes()).await.unwrap();
+                let mut response = Vec::new();
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    app.read_to_end(&mut response),
+                )
+                .await
+                .expect("relay must answer")
+                .unwrap();
+                assert!(
+                    String::from_utf8_lossy(&response).starts_with(&format!("HTTP/1.1 {expected}")),
+                    "{protocol} {path}: {}",
+                    String::from_utf8_lossy(&response)
+                );
+                drop(app);
+                tokio::time::timeout(std::time::Duration::from_secs(5), relay)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                let received = server.await.unwrap();
+                assert_eq!(
+                    received.is_empty(),
+                    expected == "403 Forbidden",
+                    "{protocol} {path}: denied calls must not reach upstream"
+                );
+            }
+        }
     }
 
     /// A `tools/call` that no JSON-RPC-family fixture below allows.
@@ -14745,7 +15036,7 @@ network_policies:
     #[test]
     fn withheld_routes_keep_the_body_limit_of_their_signing_or_rewrite_step() {
         let delivery = |fields: &str| {
-            let val = regorus::Value::from_json_str(&format!(
+            let val: crate::policy_types::EndpointConfig = serde_json::from_str(&format!(
                 r#"{{"protocol": "rest", "host": "api.example.test", "port": 443{fields}}}"#
             ))
             .unwrap();
@@ -16756,5 +17047,211 @@ network_policies:
             .expect("relay should complete")
             .unwrap()
             .unwrap();
+    }
+
+    // --- Passthrough middleware across policy reloads ---
+
+    const PASSTHROUGH_RELOAD_POLICY: &str = r#"
+network_middlewares:
+  scheme:
+    middleware: test/scheme
+    on_error: fail_closed
+    endpoints:
+      include: ["api.example.test"]
+network_policies:
+  passthrough_api:
+    name: passthrough_api
+    endpoints:
+      - host: api.example.test
+        port: 443
+    binaries:
+      - { path: /usr/bin/curl }
+"#;
+
+    /// [`PASSTHROUGH_RELOAD_POLICY`] after approving an endpoint for another host.
+    const PASSTHROUGH_RELOAD_AND_OTHER_POLICY: &str = r#"
+network_middlewares:
+  scheme:
+    middleware: test/scheme
+    on_error: fail_closed
+    endpoints:
+      include: ["api.example.test"]
+network_policies:
+  passthrough_api:
+    name: passthrough_api
+    endpoints:
+      - host: api.example.test
+        port: 443
+    binaries:
+      - { path: /usr/bin/curl }
+  other:
+    name: other
+    endpoints:
+      - host: other.example.test
+        port: 443
+    binaries:
+      - { path: /usr/bin/curl }
+"#;
+
+    /// [`PASSTHROUGH_RELOAD_POLICY`] with this host's chain made fail-open.
+    const PASSTHROUGH_RELOAD_CHAIN_CHANGED_POLICY: &str = r#"
+network_middlewares:
+  scheme:
+    middleware: test/scheme
+    on_error: fail_open
+    endpoints:
+      include: ["api.example.test"]
+network_policies:
+  passthrough_api:
+    name: passthrough_api
+    endpoints:
+      - host: api.example.test
+        port: 443
+    binaries:
+      - { path: /usr/bin/curl }
+"#;
+
+    fn passthrough_reload_input() -> NetworkInput {
+        NetworkInput {
+            host: "api.example.test".into(),
+            port: 443,
+            binary_path: PathBuf::from("/usr/bin/curl"),
+            binary_sha256: String::new(),
+            ancestors: vec![],
+            cmdline_paths: vec![],
+        }
+    }
+
+    /// The guard the proxy pins for an established passthrough connection:
+    /// it re-pins through reloads that leave the connection's contract intact.
+    fn established_passthrough_guard(
+        engine: &Arc<OpaEngine>,
+        input: &NetworkInput,
+    ) -> PolicyGenerationGuard {
+        let generation = engine.authorize_egress(input).unwrap().generation;
+        assert!(
+            crate::opa::PolicyRevalidator::capture(engine, input.clone(), generation, None)
+                .is_some(),
+            "fixture must authorize the connection"
+        );
+        engine
+            .revalidating_generation_guard(input.clone(), generation, None)
+            .unwrap()
+    }
+
+    async fn read_http_head<R: AsyncRead + Unpin>(reader: &mut R) -> Vec<u8> {
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            let n = reader.read(&mut byte).await.unwrap();
+            assert!(n > 0, "peer closed before a complete HTTP head");
+            head.push(byte[0]);
+        }
+        head
+    }
+
+    /// Send one request on a kept-alive passthrough connection with
+    /// middleware, reload the policy to `reload_data`, then send a second.
+    ///
+    /// Returns how many requests reached middleware and whether the second
+    /// request reached upstream.
+    async fn second_passthrough_request_after_reload(reload_data: &str) -> (usize, bool) {
+        use openshell_supervisor_middleware::{ChainRunner, MiddlewareRegistry};
+
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let engine =
+            Arc::new(OpaEngine::from_strings(TEST_POLICY, PASSTHROUGH_RELOAD_POLICY).unwrap());
+        let registry = MiddlewareRegistry::connect_services(
+            vec![Arc::new(SchemeRecorder(seen.clone()))],
+            Vec::new(),
+        )
+        .await
+        .expect("connect named middleware services");
+        engine.set_middleware_runner_for_tests(ChainRunner::from_registry(registry));
+        let generation_guard = established_passthrough_guard(&engine, &passthrough_reload_input());
+        let ctx = L7EvalContext {
+            host: "api.example.test".into(),
+            port: 443,
+            request_default_port: Some(443),
+            policy_name: "passthrough_api".into(),
+            binary_path: "/usr/bin/curl".into(),
+            ..Default::default()
+        };
+
+        let (mut app, mut relay_client) = tokio::io::duplex(8192);
+        let (mut relay_upstream, mut upstream) = tokio::io::duplex(8192);
+        let relay_engine = Arc::clone(&engine);
+        let relay = tokio::spawn(async move {
+            relay_passthrough_with_credentials(
+                &mut relay_client,
+                &mut relay_upstream,
+                &ctx,
+                &generation_guard,
+                Some(
+                    &PolicyEngine::from(relay_engine)
+                        .passthrough_middleware()
+                        .unwrap(),
+                ),
+            )
+            .await
+        });
+        let timeout = std::time::Duration::from_secs(1);
+        let request = b"GET /v1/messages HTTP/1.1\r\nHost: api.example.test\r\n\r\n";
+
+        app.write_all(request).await.unwrap();
+        tokio::time::timeout(timeout, read_http_head(&mut upstream))
+            .await
+            .expect("first request should reach upstream");
+        upstream
+            .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+            .await
+            .unwrap();
+        let response = tokio::time::timeout(timeout, read_http_head(&mut app))
+            .await
+            .expect("first response should reach the client");
+        assert!(String::from_utf8_lossy(&response).contains("204 No Content"));
+
+        engine.reload(TEST_POLICY, reload_data).unwrap();
+
+        app.write_all(request).await.unwrap();
+        let mut second = [0u8; 1024];
+        let forwarded = matches!(
+            tokio::time::timeout(std::time::Duration::from_millis(500), upstream.read(&mut second))
+                .await,
+            Ok(Ok(n)) if n > 0
+        );
+        let middleware_calls = seen.lock().unwrap().len();
+
+        drop(app);
+        drop(upstream);
+        let _ = tokio::time::timeout(timeout, relay).await;
+        (middleware_calls, forwarded)
+    }
+
+    #[tokio::test]
+    async fn passthrough_middleware_connection_serves_next_request_after_unrelated_reload() {
+        let (middleware_calls, forwarded) =
+            second_passthrough_request_after_reload(PASSTHROUGH_RELOAD_AND_OTHER_POLICY).await;
+
+        assert_eq!(middleware_calls, 2, "both requests ran through middleware");
+        assert!(
+            forwarded,
+            "approving another host must not end the connection"
+        );
+    }
+
+    #[tokio::test]
+    async fn passthrough_middleware_connection_drops_next_request_after_its_chain_changes() {
+        let (middleware_calls, forwarded) =
+            second_passthrough_request_after_reload(PASSTHROUGH_RELOAD_CHAIN_CHANGED_POLICY).await;
+
+        assert_eq!(
+            middleware_calls, 1,
+            "only the first request reached middleware"
+        );
+        assert!(
+            !forwarded,
+            "a changed chain must not apply to the old connection"
+        );
     }
 }

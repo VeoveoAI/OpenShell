@@ -28,14 +28,17 @@
 
 mod cleanup;
 mod cli;
+mod cli_child;
 mod cli_sandbox;
 mod context;
 mod error;
 pub mod gateway;
 mod image;
+mod logs;
 mod output;
 pub mod policy;
 mod poll;
+pub mod profile;
 pub mod program;
 mod provider;
 mod ready;
@@ -45,17 +48,21 @@ mod yaml_file;
 
 pub use cleanup::CLEANUP_TIMEOUT;
 pub use cli::{CLI_TIMEOUT, Cli, CliOutput};
+pub use cli_child::CliChild;
 pub use cli_sandbox::CliSandboxBuilder;
 pub use context::{
-    Context, DELETE_TIMEOUT, EXEC_TIMEOUT, ExecOutput, READY_TIMEOUT, STOP_TIMEOUT, Sandbox,
-    SandboxBuilder,
+    Context, DELETE_TIMEOUT, EXEC_TIMEOUT, ExecOutput, MAX_SANDBOX_NAME_LEN, READY_TIMEOUT,
+    STOP_TIMEOUT, Sandbox, SandboxBuilder,
 };
 pub use error::{Error, Result, ResultExt};
 pub use gateway::Gateway;
 pub use image::{PYTHON_BINARIES, base_image, python_image};
+pub use logs::{LOGS_TIMEOUT, Logs};
 pub use openshell_sdk as sdk;
 pub use poll::{Poll, poll_until, with_deadline};
+pub use profile::{Credential, Profile};
 pub use program::main;
+pub use provider::ProviderBuilder;
 pub use ready::check as check_ready;
 pub use registry::Test;
 pub use run::{TestInfo, run};

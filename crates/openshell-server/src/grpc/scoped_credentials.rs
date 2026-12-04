@@ -194,9 +194,14 @@ async fn mint(
         })?
         .map_err(|_| Status::unavailable("scoped credential mint admission closed"))?;
 
-    let minted = mint_scoped_client_credentials(&state.credentials, &refresh_state, &req.scope)
-        .await
-        .map_err(scoped_mint_status)?;
+    let minted = mint_scoped_client_credentials(
+        &state.store,
+        &state.credentials,
+        &refresh_state,
+        &req.scope,
+    )
+    .await
+    .map_err(scoped_mint_status)?;
     Ok(MintScopedProviderCredentialResponse {
         access_token: minted.access_token,
         expiration_time: Some(
