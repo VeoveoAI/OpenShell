@@ -622,3 +622,9 @@ and native image updates. It does not promise retained-home adoption by a new
 sandbox ID with the same display name. Docker continues to reject
 `keep_workspace=true`; Kubernetes owns the supported retained-PVC replacement
 path and its owner/identity checks.
+
+A startup-fixed native gateway pin remains subject to a policy backend's native
+`DestinationPolicy::allows_gateway` permission. Direct CONNECT, forward HTTP
+and transparent connections intersect that permission with the already bounded
+ingress sockets. Refusal, evaluation failure or an empty intersection denies
+the destination; no workload or service-alias DNS lookup is introduced.

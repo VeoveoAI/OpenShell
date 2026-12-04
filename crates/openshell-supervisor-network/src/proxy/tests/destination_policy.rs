@@ -184,3 +184,83 @@ fn private_grants_keep_hard_address_and_port_blocks() {
             .expect_err("private grants must retain the port 6443 block");
     }
 }
+
+#[derive(Debug, Clone, Copy)]
+enum GatewayPermission {
+    Allow,
+    Refuse,
+    Unavailable,
+}
+
+#[derive(Debug)]
+struct NativeGatewayPolicy {
+    permission: GatewayPermission,
+    checked: Arc<std::sync::Mutex<Vec<IpAddr>>>,
+}
+
+impl openshell_policy_runtime_interface::ResolvedAddressPolicy for NativeGatewayPolicy {
+    fn rejection(&self, _: &str, _: IpAddr) -> Option<String> {
+        Some("ordinary destinations are refused by this fixture".into())
+    }
+    fn blocks_control_plane(&self, _: &str) -> bool {
+        true
+    }
+    fn ip_constrained(&self) -> bool {
+        true
+    }
+    fn allows_gateway(&self, ip: IpAddr) -> std::result::Result<bool, String> {
+        self.checked.lock().unwrap().push(ip);
+        match self.permission {
+            GatewayPermission::Allow => Ok(true),
+            GatewayPermission::Refuse => Ok(false),
+            GatewayPermission::Unavailable => Err("synthetic policy unavailable".into()),
+        }
+    }
+}
+
+#[tokio::test]
+async fn native_service_pin_intersects_the_native_gateway_permission() {
+    let host = "team--application.openshell.localhost";
+    for permission in [
+        GatewayPermission::Allow,
+        GatewayPermission::Refuse,
+        GatewayPermission::Unavailable,
+    ] {
+        let checked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut decision = authorize_destination(host, host, 17670, &[]);
+        decision.endpoint.destination_policy = Some(
+            openshell_policy_runtime_interface::DestinationPolicy::new(NativeGatewayPolicy {
+                permission,
+                checked: checked.clone(),
+            }),
+        );
+        let ingress = crate::native_service::NativeServiceIngress::from_endpoint(
+            Some("https://localhost:17670"),
+            Some("127.0.0.1".parse().unwrap()),
+        )
+        .unwrap();
+        let result = hydrate_destination_plan(&mut decision, Some(ingress), None, None);
+        assert_eq!(
+            *checked.lock().unwrap(),
+            vec!["127.0.0.1".parse::<IpAddr>().unwrap()]
+        );
+        if matches!(permission, GatewayPermission::Allow) {
+            result.unwrap();
+            let connector = validate_destination(DestinationRequest {
+                host,
+                port: 17670,
+                sandbox_entrypoint_pid: 0,
+                plan: decision.endpoint.destination.as_ref().unwrap(),
+            })
+            .await
+            .unwrap();
+            assert_eq!(connector.addrs(), &["127.0.0.1:17670".parse().unwrap()]);
+        } else {
+            assert_eq!(
+                result.unwrap_err().kind,
+                DestinationDenialKind::PolicyAddress
+            );
+            assert!(decision.endpoint.destination.is_none());
+        }
+    }
+}

@@ -1310,20 +1310,14 @@ async fn pinned_transparent_plan<R: TrustedResolver>(
         .lookup_for_pin(destination.ip(), destination.port())
         .await?
         .pinned_plan(plan)?;
-    if let destination::AddressAuthorization::NativeServiceIngress(pin) =
-        &pinned.address_authorization
-    {
-        let allowed = policy_admitted_addresses(
-            decision,
-            destination.port(),
-            pin.sockets().iter().map(SocketAddr::ip).collect(),
-        );
-        let pin = pin
-            .restrict_to(&allowed)
-            .ok_or(MappingLookupError::InvalidMapping)?;
-        return Ok(DestinationValidationPlan {
-            address_authorization: destination::AddressAuthorization::NativeServiceIngress(pin),
-        });
+    if matches!(
+        &pinned.address_authorization,
+        destination::AddressAuthorization::NativeServiceIngress(_)
+    ) {
+        // Hydration already intersected native gateway policy permission. The
+        // mapping may only narrow those exact sockets, never reclassify them
+        // as ordinary DNS destinations.
+        return Ok(pinned);
     }
     let destination::AddressAuthorization::PinnedResolved(addresses) = pinned.address_authorization
     else {
@@ -4406,7 +4400,7 @@ fn hydrate_destination_plan(
     let host = decision.intent.destination.host.clone();
     let raw_allowed_ips = query_allowed_ips(decision);
     let exact_declared_host = decision.endpoint.exact_declared_host;
-    let plan = if crate::native_service::is_reserved_service_host(&host) {
+    let mut plan = if crate::native_service::is_reserved_service_host(&host) {
         destination::build_native_service_plan(
             &host,
             decision.intent.destination.port,
@@ -4424,6 +4418,30 @@ fn hydrate_destination_plan(
             decision.endpoint.destination_policy.as_ref(),
         )?
     };
+    if let (Some(policy), destination::AddressAuthorization::NativeServiceIngress(pin)) = (
+        decision.endpoint.destination_policy.as_ref(),
+        &plan.address_authorization,
+    ) {
+        let denied = || DestinationDenial {
+            kind: DestinationDenialKind::PolicyAddress,
+            reason: "native service gateway is not permitted by the destination policy".into(),
+        };
+        if BLOCKED_CONTROL_PLANE_PORTS.contains(&decision.intent.destination.port)
+            && destination::policy_blocks_control_plane(policy, &host)
+        {
+            return Err(denied());
+        }
+        let mut allowed = Vec::new();
+        for address in pin.sockets() {
+            if policy.allows_gateway(address.ip()).map_err(|_| denied())? {
+                allowed.push(address.ip());
+            }
+        }
+        let pin = pin.restrict_to(&allowed).ok_or_else(denied)?;
+        plan = DestinationValidationPlan {
+            address_authorization: destination::AddressAuthorization::NativeServiceIngress(pin),
+        };
+    }
     decision.endpoint.destination = Some(plan);
     Ok(())
 }
