@@ -1389,11 +1389,7 @@ impl MockClient {
         spec: SandboxSpec,
         options: CreateRetryOptions,
     ) -> std::pin::Pin<
-        Box<
-            impl std::future::Future<
-                Output = Result<openshell_sdk::SandboxRef, openshell_sdk::SdkError>,
-            > + '_,
-        >,
+        Box<impl Future<Output = Result<openshell_sdk::SandboxRef, openshell_sdk::SdkError>> + '_>,
     > {
         Box::pin(self.0.create_sandbox_with_retry(spec, options))
     }

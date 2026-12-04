@@ -3117,12 +3117,10 @@ async fn acquire_forward_connection_guard(
             }
             return Err(error);
         }
+    } else if token.is_empty() {
+        acquire_sandbox_connection_slot(state, &sandbox_id)?;
     } else {
-        if token.is_empty() {
-            acquire_sandbox_connection_slot(state, &sandbox_id)?;
-        } else {
-            acquire_ssh_connection_slots(state, token, &sandbox_id)?;
-        }
+        acquire_ssh_connection_slots(state, token, &sandbox_id)?;
     }
     Ok(ForwardConnectionGuard {
         state: state.clone(),

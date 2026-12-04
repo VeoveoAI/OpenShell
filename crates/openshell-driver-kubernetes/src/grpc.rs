@@ -235,20 +235,22 @@ impl ComputeDriver for ComputeDriverService {
         &self,
         request: Request<DeleteSandboxRequest>,
     ) -> Result<Response<DeleteSandboxResponse>, Status> {
-        self.rpc_tracer
-            .trace(openshell_otel::rpc::DELETE_SANDBOX, async {
-                let request = request.into_inner();
-                if request.sandbox_id.is_empty() {
-                    return Err(Status::invalid_argument("sandbox_id is required"));
-                }
-                let deleted = self
-                    .driver
-                    .delete_sandbox(&request.sandbox_id, request.keep_workspace)
-                    .await
-                    .map_err(Status::internal)?;
-                Ok(Response::new(DeleteSandboxResponse { deleted }))
-            })
-            .await
+        Box::pin(
+            self.rpc_tracer
+                .trace(openshell_otel::rpc::DELETE_SANDBOX, async {
+                    let request = request.into_inner();
+                    if request.sandbox_id.is_empty() {
+                        return Err(Status::invalid_argument("sandbox_id is required"));
+                    }
+                    let deleted = self
+                        .driver
+                        .delete_sandbox(&request.sandbox_id, request.keep_workspace)
+                        .await
+                        .map_err(Status::internal)?;
+                    Ok(Response::new(DeleteSandboxResponse { deleted }))
+                }),
+        )
+        .await
     }
 
     type WatchSandboxesStream = ComputeDriverWatchStream;

@@ -859,27 +859,6 @@ mod transparent_runtime_tests {
     }
 }
 
-#[cfg(test)]
-mod native_service_tests {
-    use super::read_native_gateway_ca;
-
-    #[test]
-    fn native_service_ca_input_fails_closed_without_exposing_paths_or_os_errors() {
-        assert_eq!(
-            read_native_gateway_ca(None).unwrap_err().to_string(),
-            "native gateway CA is not configured"
-        );
-        let directory = tempfile::tempdir().unwrap();
-        let missing = directory.path().join("private-ca.pem");
-        assert_eq!(
-            read_native_gateway_ca(Some(&missing))
-                .unwrap_err()
-                .to_string(),
-            "native gateway CA could not be read"
-        );
-    }
-}
-
 /// Register configured NAT64 prefixes and discover the network's prefix
 /// through the trusted resolver, then report the prefixes in effect.
 async fn configure_nat64(configured: Vec<Nat64Prefix>) {
@@ -903,4 +882,25 @@ async fn configure_nat64(configured: Vec<Nat64Prefix>) {
         }
     };
     crate::telemetry::egress_emit!(setup.event());
+}
+
+#[cfg(test)]
+mod native_service_tests {
+    use super::read_native_gateway_ca;
+
+    #[test]
+    fn native_service_ca_input_fails_closed_without_exposing_paths_or_os_errors() {
+        assert_eq!(
+            read_native_gateway_ca(None).unwrap_err().to_string(),
+            "native gateway CA is not configured"
+        );
+        let directory = tempfile::tempdir().unwrap();
+        let missing = directory.path().join("private-ca.pem");
+        assert_eq!(
+            read_native_gateway_ca(Some(&missing))
+                .unwrap_err()
+                .to_string(),
+            "native gateway CA could not be read"
+        );
+    }
 }
