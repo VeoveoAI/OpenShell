@@ -1371,10 +1371,40 @@ async fn start_mock(state: Arc<MockState>) -> String {
     endpoint
 }
 
-async fn connect(endpoint: &str) -> OpenShellClient {
-    OpenShellClient::connect(ClientConfig::new(endpoint))
-        .await
-        .expect("connect should succeed against local mock")
+/// Keep the native retry future on the heap at the mock-client boundary.
+/// Its 16,392-byte state exceeds the workspace future-size lint threshold.
+struct MockClient(OpenShellClient);
+
+impl std::ops::Deref for MockClient {
+    type Target = OpenShellClient;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl MockClient {
+    fn create_sandbox_with_retry(
+        &self,
+        spec: SandboxSpec,
+        options: CreateRetryOptions,
+    ) -> std::pin::Pin<
+        Box<
+            impl std::future::Future<
+                Output = Result<openshell_sdk::SandboxRef, openshell_sdk::SdkError>,
+            > + '_,
+        >,
+    > {
+        Box::pin(self.0.create_sandbox_with_retry(spec, options))
+    }
+}
+
+async fn connect(endpoint: &str) -> MockClient {
+    MockClient(
+        OpenShellClient::connect(ClientConfig::new(endpoint))
+            .await
+            .expect("connect should succeed against local mock"),
+    )
 }
 
 #[tokio::test]
