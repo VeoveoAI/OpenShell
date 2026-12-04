@@ -1459,6 +1459,37 @@ fn relay_channel(
     }
 }
 
+/// ForwardTcp returns success only after the supervisor has claimed its relay.
+/// Keep the real claim (and peer stream) alive while checking the audit record.
+async fn claim_forward_relay(
+    state: &crate::ServerState,
+    supervisor: &mut tokio::sync::mpsc::Receiver<openshell_core::proto::GatewayMessage>,
+) -> (String, crate::supervisor_session::ClaimedRelay) {
+    use crate::auth::principal::{SandboxIdentitySource, SandboxPrincipal};
+    use openshell_core::proto::gateway_message::Payload;
+    loop {
+        let message = tokio::time::timeout(std::time::Duration::from_secs(5), supervisor.recv())
+            .await
+            .expect("forward must request its supervisor relay")
+            .expect("supervisor session must remain connected");
+        if let Some(Payload::RelayOpen(open)) = message.payload {
+            let principal = Principal::Sandbox(SandboxPrincipal {
+                sandbox_id: "sb-agent-01".into(),
+                source: SandboxIdentitySource::BootstrapJwt {
+                    issuer: "openshell-gateway:test".into(),
+                    auth_epoch: None,
+                },
+                trust_domain: Some("openshell".into()),
+            });
+            let relay = state
+                .supervisor_sessions
+                .claim_relay(&open.channel_id, Some(&principal))
+                .unwrap();
+            return (open.channel_id, relay);
+        }
+    }
+}
+
 fn exec_request() -> ExecSandboxRequest {
     ExecSandboxRequest {
         workspace_scope: Some(workspace_selector("default")),
@@ -1595,7 +1626,7 @@ async fn rejected_exec_names_the_requested_sandbox() {
 async fn ssh_session_and_forward_records_name_the_session_but_never_its_token() {
     let state = test_server_state().await;
     let mut supervisor = ready_sandbox(&state).await;
-    let service = OpenShellService::new(state);
+    let service = OpenShellService::new(state.clone());
 
     let (result, created) = record(
         "CreateSshSession",
@@ -1632,8 +1663,10 @@ async fn ssh_session_and_forward_records_name_the_session_but_never_its_token() 
             payload: Some(tcp_forward_frame::Payload::Data(CANARY.into())),
         },
     ]);
-    let (result, forwarded) =
-        record("ForwardTcp", service.forward_tcp(authed_request(forward))).await;
+    let ((result, forwarded), (channel_id, _relay)) = tokio::join!(
+        record("ForwardTcp", service.forward_tcp(authed_request(forward))),
+        claim_forward_relay(&state, &mut supervisor),
+    );
     result.unwrap();
     assert_eq!(
         forwarded["resources"],
@@ -1641,7 +1674,7 @@ async fn ssh_session_and_forward_records_name_the_session_but_never_its_token() 
             default_workspace(),
             agent_sandbox(),
             ssh_session,
-            {"type": "forward", "uid": relay_channel(&mut supervisor)},
+            {"type": "forward", "uid": channel_id},
         ]),
         "{forwarded}"
     );
@@ -1682,7 +1715,7 @@ async fn direct_ssh_checks_the_selected_sandbox_and_audits_the_admitted_connecti
     let mut state = test_server_state().await;
     Arc::get_mut(&mut state).unwrap().admin_role = "openshell-admin".into();
     let mut supervisor = ready_sandbox(&state).await;
-    let service = OpenShellService::new(state);
+    let service = OpenShellService::new(state.clone());
     let selected = service
         .get_sandbox(authed_request(GetSandboxRequest {
             name: "agent-01".into(),
@@ -1714,13 +1747,16 @@ async fn direct_ssh_checks_the_selected_sandbox_and_audits_the_admitted_connecti
     assert_eq!(result.err().unwrap().code(), Code::FailedPrecondition);
     assert!(supervisor.try_recv().is_err());
 
-    let (result, event) = record("ForwardTcp", service.forward_tcp(forward(&id))).await;
+    let ((result, event), (channel_id, _relay)) = tokio::join!(
+        record("ForwardTcp", service.forward_tcp(forward(&id))),
+        claim_forward_relay(&state, &mut supervisor),
+    );
     result.unwrap();
     assert_eq!(
         event["resources"],
         json!([
             default_workspace(), agent_sandbox(),
-            { "type": "forward", "uid": relay_channel(&mut supervisor), "data": {"target":"ssh","admission":"gateway_principal"} }
+            { "type": "forward", "uid": channel_id, "data": {"target":"ssh","admission":"gateway_principal"} }
         ])
     );
 }
@@ -1753,7 +1789,7 @@ async fn revoking_an_unknown_ssh_session_names_nothing() {
 async fn tcp_forwards_record_their_target() {
     let state = test_server_state().await;
     let mut supervisor = ready_sandbox(&state).await;
-    let service = OpenShellService::new(state);
+    let service = OpenShellService::new(state.clone());
     let init = TcpForwardFrame {
         payload: Some(tcp_forward_frame::Payload::Init(TcpForwardInit {
             sandbox: "agent-01".into(),
@@ -1766,18 +1802,20 @@ async fn tcp_forwards_record_their_target() {
         })),
     };
 
-    let (result, event) = record(
-        "ForwardTcp",
-        service.forward_tcp(authed_request(client_stream(&[init]))),
-    )
-    .await;
+    let ((result, event), (channel_id, _relay)) = tokio::join!(
+        record(
+            "ForwardTcp",
+            service.forward_tcp(authed_request(client_stream(&[init])))
+        ),
+        claim_forward_relay(&state, &mut supervisor),
+    );
 
     result.unwrap();
     assert_eq!(
         event["resources"][2],
         json!({
             "type": "forward",
-            "uid": relay_channel(&mut supervisor),
+            "uid": channel_id,
             "data": {"host": "127.0.0.1", "port": 8080},
         }),
         "{event}"

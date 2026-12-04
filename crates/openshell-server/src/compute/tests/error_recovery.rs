@@ -555,6 +555,10 @@ async fn failed_error_stop_retains_retryable_state_without_claiming_success() {
 #[tokio::test]
 async fn watch_update_retries_after_concurrent_replica_write() {
     let driver = ControlledDriver::new();
+    // CAS retries revalidate the queued event against the driver's live state.
+    driver.set_get_outcome(ControlledGetOutcome::Sandbox(Box::new(
+        ready_driver_sandbox("sb-retry", "sandbox-retry"),
+    )));
     let runtime = test_runtime(driver.clone()).await;
     let mut sandbox = sandbox_record("sb-retry", "sandbox-retry", SandboxPhase::Provisioning);
     let endpoint = openshell_core::proto::EndpointStatus {
@@ -598,6 +602,32 @@ async fn watch_update_retries_after_concurrent_replica_write() {
         current.metadata.as_ref().unwrap().resource_version
             > before.metadata.as_ref().unwrap().resource_version,
         "the converged write advances the resource version"
+    );
+}
+
+/// A queued Ready event is not authoritative after a conflicting write when
+/// the driver's live read no longer confirms the sandbox.
+#[tokio::test]
+async fn watch_update_retry_defers_when_live_sandbox_is_missing() {
+    let driver = ControlledDriver::new();
+    let runtime = test_runtime(driver).await;
+    let sandbox = sandbox_record("sb-missing", "sandbox-missing", SandboxPhase::Provisioning);
+    runtime.store.put_message(&sandbox).await.unwrap();
+    register_test_supervisor_session(&runtime, sandbox.object_id());
+    runtime.sandbox_update_conflict_hook.arm(1);
+
+    runtime
+        .apply_watch_event(sandbox_watch_event(ready_driver_sandbox(
+            sandbox.object_id(),
+            sandbox.object_name(),
+        )))
+        .await
+        .unwrap();
+
+    assert_eq!(runtime.sandbox_update_conflict_hook.fired(), 1);
+    assert_eq!(
+        stored(&runtime, sandbox.object_id()).await.phase(),
+        SandboxPhase::Provisioning as i32
     );
 }
 
@@ -751,6 +781,10 @@ async fn watch_update_retry_retains_ready_after_concurrent_promotion() {
 #[tokio::test]
 async fn watch_update_defers_to_reconciliation_after_persistent_conflicts() {
     let driver = ControlledDriver::new();
+    // CAS retries revalidate the queued event against the driver's live state.
+    driver.set_get_outcome(ControlledGetOutcome::Sandbox(Box::new(
+        ready_driver_sandbox("sb-persistent", "sandbox-persistent"),
+    )));
     let runtime = test_runtime(driver.clone()).await;
     let sandbox = sandbox_record(
         "sb-persistent",
@@ -830,6 +864,10 @@ async fn watch_update_does_not_retry_non_conflict_errors() {
 #[tokio::test]
 async fn watch_update_exhaustion_does_not_block_other_sandboxes() {
     let driver = ControlledDriver::new();
+    // CAS retries revalidate the queued event against the driver's live state.
+    driver.set_get_outcome(ControlledGetOutcome::Sandbox(Box::new(
+        ready_driver_sandbox("sb-conflict", "sandbox-conflict"),
+    )));
     let runtime = test_runtime(driver.clone()).await;
     for sandbox in [
         sandbox_record(

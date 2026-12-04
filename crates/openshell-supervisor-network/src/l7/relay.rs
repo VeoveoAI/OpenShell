@@ -12666,6 +12666,26 @@ network_policies:
     binaries: [{{ path: /usr/bin/python3 }}]
 "#
             );
+            // Native policy admission rejects overlapping REST/MCP parsers,
+            // even if the MCP path is more specific. Exercise the real relay
+            // on separate routes while keeping that original refusal covered.
+            let yaml = if protocol == "mcp" {
+                let proto = openshell_policy::parse_sandbox_policy(&yaml).unwrap();
+                assert!(
+                    OpaEngine::from_proto(&proto)
+                        .err()
+                        .unwrap()
+                        .to_string()
+                        .contains("ambiguity")
+                );
+                yaml.replacen(
+                    "protocol: rest",
+                    "path: /public/**\n        protocol: rest",
+                    1,
+                )
+            } else {
+                yaml
+            };
             for (path, body, expected) in [
                 (
                     "/services",

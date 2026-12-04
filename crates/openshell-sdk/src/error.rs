@@ -373,7 +373,7 @@ mod tests {
                     message,
                     ErrorDetails::with_error_info(
                         rpc_error::MUTATION_LOCK_TIMEOUT,
-                        rpc_error::ERROR_DOMAIN,
+                        ERROR_DOMAIN,
                         std::collections::HashMap::new(),
                     ),
                 )

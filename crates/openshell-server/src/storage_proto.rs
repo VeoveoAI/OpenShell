@@ -264,14 +264,20 @@ mod tests {
     // and the public/durable overlap remain unchanged.
     // The service backend HTTP version is part of both schemas. Legacy
     // endpoint records omit it and continue to use HTTP/1.1.
+    // The fork adds six public messages: ProviderCredentialRequestScope,
+    // StrictCredentialEndpoint, StaticCredentialPlacement,
+    // StaticCredentialRequestScope, and MintScopedProviderCredential's request
+    // and response. Only ProviderCredentialRequestScope also enters the durable
+    // closure (via provider profiles), hence the one-message overlap increase.
+    // Existing field tags and prior-payload decoding fixtures remain unchanged.
     const PUBLIC_RPC_SCHEMA_SHA256: &str =
-        "edfc80ad192e77e1a9d1e1d6e3342280e4438f8bf7cb49969f580060df9a056a";
+        "f9151f6351ae2e3ad13dd9ed94f77e850913933c54270e848a57214170493aed";
     // The storage.v2 refresh root adds retired handles and the first mint's
     // provider revision. All fields from the prior root retain their wire tags.
     const DURABLE_SCHEMA_SHA256: &str =
-        "ca31950286327bc385fae933bbb9e34d3c9191214f9b549c558bba40957fcc65";
+        "59d89e2c125e3cf35a556ee371af3410c095de8170f97a46f6898521761b37a0";
     const PUBLIC_DURABLE_OVERLAP_SHA256: &str =
-        "d0eead2cd403f6f52ecd9b7df73ca7db15e84dd847e11bc9d50469970204e589";
+        "347b6907f3c71b309e20ea15caf12f573ae2b175bf16b747f719e5f651e8fa05";
     // Encoded with the schema that omitted stable_placeholder. Keep these
     // bytes fixed so the current encoder cannot hide a compatibility change.
     const LEGACY_STATIC_PROFILE: &str = "0a240a116c65676163792d70726f66696c652d6964120d6c65676163792d737461746963280712510a0d6c65676163792d73746174696312184c6567616379207374617469632063726564656e7469616c2a260a076170695f6b65791a1153594e5448455449435f4150495f4b455920012a06626561726572";
@@ -315,6 +321,9 @@ mod tests {
         "openshell.v1.OpenShell/PeerGetSandboxProviderStatus|.openshell.v1.GetSandboxProviderStatusRequest|.openshell.v1.GetSandboxProviderStatusResponse|false|false",
         "openshell.v1.OpenShell/PeerReportEndpointStatus|.openshell.v1.ReportEndpointStatusRequest|.openshell.v1.ReportEndpointStatusResponse|false|false",
         "openshell.v1.OpenShell/PeerReportProviderReadiness|.openshell.v1.ReportProviderReadinessRequest|.openshell.v1.ReportProviderReadinessResponse|false|false",
+    ];
+    const SCOPED_CREDENTIAL_RPC_SIGNATURES: [&str; 1] = [
+        "openshell.v1.OpenShell/MintScopedProviderCredential|.openshell.v1.MintScopedProviderCredentialRequest|.openshell.v1.MintScopedProviderCredentialResponse|false|false",
     ];
     const PEER_CONFIG_RPC_SIGNATURES: [&str; 1] = [
         "openshell.v1.OpenShell/PeerNotifyConfigUpdate|.openshell.v1.PeerNotifyConfigUpdateRequest|.openshell.v1.PeerNotifyConfigUpdateResponse|false|false",
@@ -751,10 +760,13 @@ mod tests {
                 "peer owner RPC is missing or changed: {signature}"
             );
         }
-        for signature in PEER_CONFIG_RPC_SIGNATURES {
+        for signature in PEER_CONFIG_RPC_SIGNATURES
+            .into_iter()
+            .chain(SCOPED_CREDENTIAL_RPC_SIGNATURES)
+        {
             assert!(
                 methods.iter().any(|method| method == signature),
-                "peer config RPC is missing or changed: {signature}"
+                "carried RPC is missing or changed: {signature}"
             );
         }
         assert_eq!(
@@ -762,6 +774,7 @@ mod tests {
             124 + PROVIDER_READINESS_RPC_SIGNATURES.len()
                 + PEER_OWNER_RPC_SIGNATURES.len()
                 + PEER_CONFIG_RPC_SIGNATURES.len()
+                + SCOPED_CREDENTIAL_RPC_SIGNATURES.len()
                 + isolation_methods.len()
                 + sandbox_protocol_methods.len()
                 + supervisor_host_methods.len(),
@@ -771,7 +784,8 @@ mod tests {
             methods.len(),
             91 + PROVIDER_READINESS_RPC_SIGNATURES.len()
                 + PEER_OWNER_RPC_SIGNATURES.len()
-                + PEER_CONFIG_RPC_SIGNATURES.len(),
+                + PEER_CONFIG_RPC_SIGNATURES.len()
+                + SCOPED_CREDENTIAL_RPC_SIGNATURES.len(),
             "inventory every public gateway RPC"
         );
         assert_eq!(
@@ -782,6 +796,7 @@ mod tests {
             88 + PROVIDER_READINESS_RPC_SIGNATURES.len()
                 + PEER_OWNER_RPC_SIGNATURES.len()
                 + PEER_CONFIG_RPC_SIGNATURES.len()
+                + SCOPED_CREDENTIAL_RPC_SIGNATURES.len()
         );
         assert!(methods.iter().all(|method| !method.contains(".storage.")));
         assert!(
@@ -830,9 +845,9 @@ mod tests {
                 overlap_hash.as_str(),
             ),
             (
-                (369, 32),
-                (104, 23),
-                (88, 23),
+                (375, 32),
+                (105, 23),
+                (89, 23),
                 PUBLIC_RPC_SCHEMA_SHA256,
                 DURABLE_SCHEMA_SHA256,
                 PUBLIC_DURABLE_OVERLAP_SHA256

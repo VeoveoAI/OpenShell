@@ -6182,6 +6182,23 @@ network_policies:
                             "version: 1\nnetwork_policies:\n  api:\n    endpoints:\n{broad}{narrow}{binary}"
                         )
                     };
+                    let yaml = if protocol == "mcp" && broad_protocol == "rest" {
+                        let proto = openshell_policy::parse_sandbox_policy(&yaml).unwrap();
+                        assert!(
+                            OpaEngine::from_proto(&proto)
+                                .err()
+                                .unwrap()
+                                .to_string()
+                                .contains("ambiguity")
+                        );
+                        yaml.replacen(
+                            "protocol: rest",
+                            "path: /public/**\n        protocol: rest",
+                            1,
+                        )
+                    } else {
+                        yaml
+                    };
                     let mut proto = openshell_policy::parse_sandbox_policy(&yaml).unwrap();
                     for policy in proto.network_policies.values_mut() {
                         for endpoint in &mut policy.endpoints {

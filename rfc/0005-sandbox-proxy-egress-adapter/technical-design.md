@@ -633,3 +633,17 @@ A startup-fixed native gateway pin remains subject to a policy backend's native
 and transparent connections intersect that permission with the already bounded
 ingress sockets. Refusal, evaluation failure or an empty intersection denies
 the destination; no workload or service-alias DNS lookup is introduced.
+
+## Native integration qualification
+
+Route-protocol fixtures respect the native endpoint ambiguity validator: overlapping
+REST/MCP parsers are rejected at policy load, while disjoint paths exercise actual
+allowed and denied RPC calls and credential-owner isolation. The rejection remains
+part of the fixture; relay tests do not bypass policy validation.
+
+Gateway mutation-audit fixtures claim the supervisor relay concurrently with
+`ForwardTcp`, whose successful response requires a target connection. Watch/CAS
+fixtures supply a live driver snapshot for retry revalidation, retain the bounded
+conflict/reconciliation assertions, and separately verify that a missing live
+sandbox cannot promote a queued Ready event. Public schema inventory explicitly
+classifies the scoped provider-credential RPC and its public-only messages.
