@@ -146,7 +146,7 @@ Get the gateway ID and public signing key (or JWKS) from the gateway operator an
 
 For each request, check that:
 
-- `typ` is `openshell-ext+jwt` and `alg` is `EdDSA`. Pin the algorithm; don't read it from the token.
+- `typ` is `openshell-ext+jwt` and `alg` is `ML-DSA-87` (RFC 9964). Pin the algorithm; don't read it from the token. The `kid` is the key's RFC 7638 thumbprint.
 - The signature, expiry, and exact audience are valid.
 - `iss` is `openshell-gateway:<gateway_id>`, not the gateway URL.
 - `caller_kind` and `sandbox_id` match what your service accepts.

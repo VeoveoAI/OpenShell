@@ -12,8 +12,14 @@ The OpenShell gateway uses TLS for transport to sandbox supervisors. Supervisor 
 
 | Mode | When to use |
 |---|---|
-| Built-in `pkiInitJob` (default) | The default path. A pre-install Kubernetes Job generates a self-signed CA and certificates during installation. No additional dependencies. |
+| Built-in `pkiInitJob` (default) | The default path. A pre-install and pre-upgrade Kubernetes Job generates a self-signed CA and certificates. No additional dependencies. |
 | cert-manager | Production deployments that need automatic certificate rotation managed by a running controller. |
+
+Both modes issue ECDSA P-384 keys. The built-in job's CA lasts three years and
+its server and client certificates one year. Each install or upgrade replaces
+the whole bundle with a new CA when any certificate is within 30 days of expiry
+(a year for the CA) or is not P-384, and replaces a sandbox JWT signing key
+that is not ML-DSA-87. Run `helm upgrade` at least once a year to renew them.
 
 The rest of this page covers switching to cert-manager. The built-in mode requires no configuration.
 
@@ -55,7 +61,7 @@ helm upgrade --install openshell \
   --set certManager.enabled=true
 ```
 
-The chart creates a self-signed CA, issues server and client certificates from it, and cert-manager handles renewal before expiry.
+The chart creates a self-signed P-384 CA (`certManager.caDuration`, three years by default), issues P-384 server and client certificates from it (`certManager.certificateDuration`, one year), and cert-manager handles renewal before expiry.
 The chart also runs a pre-install hook in JWT-only mode to create the gateway's
 sandbox JWT signing Secret. That Secret is separate from the cert-manager TLS
 certificate Secrets and is mounted at `/etc/openshell-jwt`.
@@ -116,7 +122,7 @@ spec:
   renewBefore: 24h
   privateKey:
     algorithm: ECDSA
-    size: 256
+    size: 384
   usages:
     - client auth
     - digital signature

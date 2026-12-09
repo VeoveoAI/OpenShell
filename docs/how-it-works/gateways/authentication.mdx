@@ -279,22 +279,21 @@ to [Workspaces](/how-it-works/workspaces).
 
 #### JWT validation
 
-The gateway validates OIDC access tokens against the issuer's JWKS endpoint. It derives the signing algorithm from each JWK's `kty` and `crv` fields, not from the JWT header:
+The gateway validates OIDC access tokens against the issuer's JWKS endpoint. It derives the signing algorithm from each JWK's `kty`, `crv`, and `alg` fields, not from the JWT header. It accepts only these algorithms:
 
 | JWK `kty` | `crv` | Algorithm |
 |---|---|---|
 | RSA | — | RS256, RS384, RS512, PS256, PS384, or PS512 |
-| EC | P-256 | ES256 |
 | EC | P-384 | ES384 |
-| OKP | Ed25519 | EdDSA (Ed25519) |
+| AKP | — | ML-DSA-87 (`alg` must be `ML-DSA-87`) |
 
-For EC and OKP keys, `crv` fully determines the algorithm. For RSA keys, the algorithm is selected from the JWK's declared `alg` field when it names one of the six RSA algorithms above; if `alg` is absent (as with Microsoft Entra ID, which omits it entirely), the gateway defaults to RS256. If `alg` names a non-RSA algorithm, the key is treated as contradictory and skipped (see below) rather than falling back to RS256.
+The gateway skips keys of any other type or curve, including P-256 (ES256), Ed25519 (EdDSA), and symmetric (HMAC) keys, so tokens signed with them are refused. An ML-DSA-87 key's `kid` must be its RFC 7638 thumbprint. For EC keys, `crv` fully determines the algorithm. For RSA keys, the algorithm is selected from the JWK's declared `alg` field when it names one of the six RSA algorithms above; if `alg` is absent (as with Microsoft Entra ID, which omits it entirely), the gateway defaults to RS256. If `alg` names a non-RSA algorithm, the key is treated as contradictory and skipped (see below) rather than falling back to RS256.
 
 The gateway accepts the `Bearer` scheme in the `Authorization` header in any letter case. It rejects tokens when the JWT header `alg` does not match the algorithm pinned from the JWK. Tokens must include `iss`, `aud`, `exp`, and `sub` claims. The `iss` and `aud` values must match the configured issuer and audience.
 
 JWKs with `use: enc`, an `alg` that genuinely contradicts the derived algorithm (for example an RSA key declaring `ES256`), or `key_ops` that excludes `verify` are skipped. The gateway refreshes the JWKS cache when it encounters an unknown key ID, throttled to at most once per second to bound how much an unknown-`kid` lookup can amplify requests against the issuer. If a refresh yields zero usable keys, the gateway keeps serving the previous key set rather than dropping all signing keys and failing every request, but only for up to three times the configured TTL. If the JWKS is still empty after that grace period, the cached keys are evicted and all tokens are rejected until the issuer recovers.
 
-Common identity providers such as Keycloak (RS256), Microsoft Entra ID (RSA), and Okta (often ES256) publish compatible signing keys.
+Common identity providers such as Keycloak (RS256) and Microsoft Entra ID (RSA) publish compatible signing keys. Okta authorization servers that sign with ES256 must be configured to use RS256.
 
 If `OPENSHELL_OIDC_SCOPES_CLAIM` is set, the gateway also enforces scopes. It accepts space-delimited scope strings such as `scope: "openid sandbox:read"` and JSON arrays such as `scp: ["sandbox:read"]`. Standard OIDC scopes such as `openid`, `profile`, `email`, and `offline_access` are ignored for authorization. `openshell:all` grants access to all scoped methods.
 

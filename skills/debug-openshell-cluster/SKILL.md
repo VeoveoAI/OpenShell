@@ -1018,6 +1018,15 @@ mount as a defect (`openshell-server-client-ca` may still exist from PKI).
 User auth is OIDC or trusted proxy (`server.auth.allowUnauthenticatedUsers=true`);
 supervisor transport still uses `openshell-client-tls`.
 
+Built-in PKI keys are ECDSA P-384. The certgen hook runs on every install and
+upgrade; it replaces the TLS Secrets with a new CA when a certificate is within
+30 days of expiry (a year for the CA) or is not P-384, and replaces
+`openshell-jwt-keys` when it is not ML-DSA-87 with its thumbprint as `kid`. If
+clients or supervisors fail TLS after a long-running install, check the
+certificates' expiry with `openssl x509 -enddate` and run `helm upgrade`.
+Supervisors and the gateway negotiate TLS 1.3 only; a peer that offers only
+TLS 1.2 or no ML-KEM or P-384 group fails the handshake.
+
 In cert-manager installs, `certManager.enabled=true` makes cert-manager own TLS
 generation. The Helm chart should still render the `openshell-certgen`
 pre-install/pre-upgrade hook in JWT-only mode to create `openshell-jwt-keys`,

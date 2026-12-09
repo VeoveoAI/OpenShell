@@ -5,8 +5,11 @@ contributor rules, and production OpenSSL/FIPS follow-up requirements.
 
 `openshell-crypto` owns first-party crypto backend selection. AWS-LC remains the
 application default; an optional system-OpenSSL backend supports explicit context
-selection by embedders. The facade preserves TLS algorithms, Ed25519 gateway
-JWTs, P-256 certificate keys, native trust roots, and credential envelope formats.
+selection by embedders. The facade applies the
+[cryptography profile](CRYPTO.md#cryptography-profile): TLS 1.3 with
+`TLS_AES_256_GCM_SHA384` and ML-KEM-1024 first, P-384 certificate keys with
+bounded lifetimes, and ML-DSA-87 JWS. It preserves native trust roots and
+credential envelope formats.
 The OpenSSL implementation builds on the standalone proof of concept following
 [the generic backend refactor](https://github.com/ai-openshell/openshell/pull/3351).
 Application-wide OpenSSL selection and downstream FIPS qualification remain
@@ -15,8 +18,8 @@ separate work; enabling this backend is not a FIPS build or compliance claim.
 ## Boundaries
 
 `CryptoBackend` defines randomness, incremental SHA-256, and AES-256-GCM without
-crypto-library types. `ProtocolBackend` adds Rustls, rcgen, and jsonwebtoken
-adapters. These adapters retain their protocol libraries' validation and encoding;
+crypto-library types. `ProtocolBackend` adds Rustls, rcgen, ML-DSA-87 JWS, and
+jsonwebtoken adapters. These adapters retain their protocol libraries' validation and encoding;
 they do not expose AWS-LC types. A later native OpenSSL TLS integration may need
 an additional transport adapter; this interface does not claim to provide one.
 
@@ -24,8 +27,22 @@ Digest creation, updates, and finalization return `Result` so backends can repor
 provider and operation failures. Callers discard a digest after an update error;
 the one-shot SHA-256 helper propagates the first failure without fallback.
 
-Callers use `aead`, `pki`, `tls`, and `jwt`, or an explicit `CryptoContext`.
+Callers use `aead`, `pki`, `tls`, `jws`, and `jwt`, or an explicit `CryptoContext`.
 Certificate policy and JWT claim validation remain at their existing callers.
+
+`jws` signs and verifies every token OpenShell issues. The AWS-LC backend
+implements it with `veoveo-jose` (pinned by commit; `deny.toml` allows only this
+crate to depend on it). `SigningKey` and `VerifyingKey` name themselves by their
+RFC 7638 thumbprint, publish an `AKP` JWK, and import PKCS#8 and SPKI documents.
+`decode_header` reads `alg`, `typ`, and `kid` without trusting them, and
+`Validation` applies the same issuer, audience, expiry, not-before, and
+required-claim checks as jsonwebtoken. `jwt` remains for verifying RSA and
+ES384 tokens from outside identity providers.
+
+`pki::generate_keypair` creates P-384 keys. `pki::CA_LIFETIME` and
+`pki::LEAF_LIFETIME` set validity periods, and `Lifetime::renewal_due` decides
+when to reissue; `pki::inspect` reads a certificate's key algorithm and validity
+without verifying it.
 `pki::KeyPair` owns a backend `SigningKey` and implements rcgen 0.14's
 `PublicKeyData` and `SigningKey` traits directly.
 The backend generates/imports keys, signs messages, and exports PKCS#8 DER.
@@ -103,8 +120,13 @@ rcgen 0.14 exposes that descriptor only with AWS-LC enabled. Existing P-521 user
 must retain AWS-LC until this limitation is resolved. This backend uses exportable
 software keys and does not add HSM or PKCS#11 loading.
 
-TLS uses `rustls-openssl` 0.4.1 with TLS 1.2/1.3, without its `fips`, vendored or
-prefer-post-quantum features. The jsonwebtoken 10 adapter includes compatibility
+The OpenSSL backend refuses TLS and JWS. `rustls-openssl` 0.4.1 has no
+`MLKEM1024` group, so its provider keeps OpenSSL's key loading and verification
+algorithms but offers no cipher suite or key-exchange group; every facade
+builder returns a configuration error. The `openssl` crate exposes no ML-DSA,
+so `jws` operations return `JwsError::Unsupported`. Certificate keys, AEAD, and
+JWT verification for outside identity providers still use OpenSSL. The adapter
+is built without its `tls12`, `fips`, vendored, or prefer-post-quantum features. The jsonwebtoken 10 adapter includes compatibility
 guards for malformed HMAC signatures, EC key consistency and algorithm/curve
 binding, RSA public-component bounds, JOSE RSA-PSS salt lengths and fixed-width
 EC JWK coordinates. Certificate key import also checks EC key consistency and
@@ -221,8 +243,14 @@ Coverage excludes dependency-owned SSH/russh primitives, AWS SigV4 signing,
 SPIFFE JWT verification, and non-Rust client runtimes. SPIFFE uses its AWS-LC
 backend directly, outside the facade. AWS SDK HTTPS also
 retains its dependency-owned selection. Non-security content hashes and ordinary
-scheduling randomness are not migrated. No SSH or PQC capability is asserted by
-the primitive capability report. Application-wide OpenSSL integration, strict
+scheduling randomness are not migrated. The capability report lists ML-DSA-87
+among key algorithms; it asserts no SSH capability.
+
+SSH algorithms follow the profile through `openshell_core::ssh_profile`, which
+restricts russh's negotiation lists on the supervisor's server and the gateway's
+exec client. russh implements `mlkem768x25519-sha256` with RustCrypto's `ml-kem`,
+`curve25519-dalek`, and `sha2`, and host keys with `p384`; these remain
+dependency-owned and are wrapped in `deny.toml`. Application-wide OpenSSL integration, strict
 policy, module version discovery, and deployment qualification remain follow-ups.
 
 Migrated paths for operator certificate fingerprints, runtime refresh replay hashes and derived token

@@ -42,7 +42,7 @@ The gateway verifies supervisor JWT-SVIDs with JWT bundles fetched from the SPIF
 
 ## OIDC User Authentication
 
-Set `gatewayConfig.openshell.gateway.oidc.issuer` to enable OIDC. The gateway validates the `Authorization: Bearer <token>` header on every request against the issuer's JWKS endpoint. It accepts JWTs signed with RS256, RS384, RS512, PS256, PS384, PS512, ES256, ES384, or EdDSA (Ed25519) keys published in the issuer JWKS. Okta tenants that sign access tokens with ES256 work without additional gateway configuration.
+Set `gatewayConfig.openshell.gateway.oidc.issuer` to enable OIDC. The gateway validates the `Authorization: Bearer <token>` header on every request against the issuer's JWKS endpoint. It accepts JWTs signed with RS256, RS384, RS512, PS256, PS384, PS512, ES384, or ML-DSA-87 keys published in the issuer JWKS, and refuses ES256, EdDSA, and HMAC tokens. Configure an Okta authorization server that signs with ES256 to use RS256.
 
 ```shell
 helm upgrade openshell \

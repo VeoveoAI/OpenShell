@@ -612,6 +612,11 @@ host-key verification. The output prints the fix. Set
 `OPENSHELL_SSH_REQUIRE_HOST_KEY=0` to connect anyway, with a `NOT verified`
 warning.
 
+Sandbox SSH servers offer only the `mlkem768x25519-sha256` key exchange and an
+ECDSA P-384 host key. `sandbox connect`, `ssh-config` entries, and other
+commands that run the system `ssh` need OpenSSH 9.9 or later; an older client
+fails with `no matching key exchange method found`. Check with `ssh -V`.
+
 For an infrastructure `Error` on a backend that supports restarting stopped sandboxes, fix the reported cause, run `sandbox stop`, and wait for it to succeed before running `sandbox start`. This retains the sandbox and persistent workspace but cannot recover deleted resources or storage. For a provisioning timeout, wait for cleanup to finish, then run `sandbox start` directly.
 
 ### Suspend and resume sandboxes

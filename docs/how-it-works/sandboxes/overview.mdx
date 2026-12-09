@@ -894,6 +894,13 @@ supervisor or container restarts, a pod is rescheduled, or the sandbox is
 stopped and started. Deleting the sandbox removes its key. Creating another
 sandbox with the same name creates a different key.
 
+The host key is ECDSA P-384 (`ecdsa-sha2-nistp384`). The sandbox's SSH server
+offers only the `mlkem768x25519-sha256` key exchange and the
+`aes256-gcm@openssh.com` cipher, so `openshell sandbox connect` and other
+clients that use the system `ssh` need OpenSSH 9.9 or later. Sandboxes created
+by an earlier release hold an Ed25519 host key, which the supervisor refuses;
+recreate them.
+
 The gateway returns the public fingerprint in `Sandbox.host_key_fingerprint`
 from sandbox creation, lookup, and listing, and in
 `CreateSshSessionResponse.host_key_fingerprint`. The value uses OpenSSH's

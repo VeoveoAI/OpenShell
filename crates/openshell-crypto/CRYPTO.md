@@ -1,19 +1,75 @@
 # Cryptography and FIPS
 
 OpenShell routes first-party security-sensitive cryptography through
-`openshell-crypto`. The workspace selects AWS-LC as the production backend.
+`openshell-crypto`. The workspace selects AWS-LC as the production backend,
+which applies the [cryptography profile](#cryptography-profile).
 The opt-in `openssl` feature supplies a system-OpenSSL backend for explicit
 context selection. Neither backend asserts deployment FIPS compliance, and strict
 posture requests fail closed. Application startup, dependency-owned transports,
 and downstream packaging/qualification remain separate OpenSSL integration work.
+
+## Cryptography profile
+
+OpenShell follows Veoveo's cryptography profile, based on CNSA 2.0. The default
+AWS-LC backend implements it; the facade offers no weaker configuration, and
+material from an earlier release is regenerated or refused rather than migrated.
+
+| Area | Profile |
+| --- | --- |
+| TLS | TLS 1.3 only, with `TLS_AES_256_GCM_SHA384` only. Key-exchange groups in preference order: `MLKEM1024`, `X25519MLKEM768`, `secp384r1`. |
+| Certificates | ECDSA P-384 keys signed with ECDSA-SHA384. CAs last three years and renew with one year left; leaf certificates last 365 days and renew with 30 days left. Validity starts one hour early to absorb clock skew. |
+| Signatures OpenShell issues | ML-DSA-87 compact JWS (RFC 9964) through `openshell_crypto::jws`: header `alg` `ML-DSA-87`, JWK `kty` `AKP` with `pub`, and `kid` the key's RFC 7638 thumbprint. This covers sandbox session JWTs, gateway-caller and extension tokens, and the gateway JWKS. |
+| Tokens from outside identity providers | RS256, RS384, RS512, PS256, PS384, PS512, ES384, and ML-DSA-87. ES256, EdDSA, and HMAC tokens are refused. |
+| SSH | Host keys `ecdsa-sha2-nistp384`; key exchange `mlkem768x25519-sha256` only; cipher `aes256-gcm@openssh.com`; MAC `hmac-sha2-512-etm@openssh.com`, which AES-GCM does not use. The supervisor's server and the gateway's exec client both restrict to this list (`openshell_core::ssh_profile`). |
+| Symmetric encryption and digests | AES-256-GCM. New digests use SHA-384; SHA-256 remains where a protocol or stored format fixes it. |
+
+`tls::PROTOCOL_VERSIONS` and the facade builders apply the TLS profile to every
+first-party client and listener. The gateway, CLI, and SDK install the profile
+as Rustls's process default before building any client, so tonic, reqwest, and
+kube clients that use that default negotiate the same profile. A peer that
+offers only TLS 1.2, another cipher suite, or none of the three groups fails the
+handshake. `tls::negotiated` reports the version, group, and suite of a
+completed handshake; the egress proxy logs both legs of each TLS connection it
+terminates.
+
+`pki::CA_LIFETIME` and `pki::LEAF_LIFETIME` bound every certificate OpenShell
+issues:
+
+| Certificate | Lifetime and rotation |
+| --- | --- |
+| Gateway CA, server, and client certificates (`generate-certs`, Helm `pkiInitJob`) | Certgen runs at each start or upgrade (package units, compose files, and the Helm pre-install/pre-upgrade hook). With a local CA key it reissues due leaf certificates from that CA and replaces a due or non-P-384 CA. In Kubernetes, whose Secrets do not hold the CA key, it replaces the whole bundle with a new CA. It also replaces sandbox JWT signing material that is not ML-DSA-87 named by its thumbprint. The gateway reloads its TLS files without a restart. |
+| cert-manager PKI (Helm `certManager`) | P-384 keys. `caDuration` defaults to three years, `certificateDuration` to one year; cert-manager renews them. |
+| Sandbox session TLS CA and server certificate | One P-384 pair per sandbox generation, valid for the CA lifetime; the CA key is discarded after issuance. A generation that outlives it must be relaunched. |
+| Egress proxy CA (Kubernetes driver, supervisor) | Generated per sandbox for the CA lifetime. A durable CA that is not P-384 or is outside its validity period is refused. |
+| Egress proxy leaf certificates | Issued per host for the leaf lifetime and reissued from the cache when renewal is due. |
+
+### Remaining classical and fixed algorithms
+
+These uses remain outside the profile because an outside party or protocol
+fixes them:
+
+| Use | Reason |
+| --- | --- |
+| `X25519MLKEM768` and `secp384r1` TLS groups | Fallbacks for peers without `MLKEM1024`; `secp384r1` alone is classical. |
+| Peer certificate signatures | Verification accepts the signature algorithms of the selected Rustls provider so OpenShell can reach public services and identity providers whose certificates use RSA or P-256. |
+| Dependency-owned TLS without the process default | Clients that carry their own provider, such as the AWS SDK's STS client, negotiate their own configuration. See the [crate README](README.md#compatibility-and-exclusions). |
+| RS256 assertions to Google and GitHub (`openshell-credential-issuer`) | The token endpoints define the algorithm and the key type of the account's credential. |
+| SPIRE JWT-SVIDs | The SPIRE server's configured key type signs them; `openshell-spire` verifies them with the `spiffe` crate. |
+| Outside identity-provider tokens signed with RSA or ES384 | Accepted for compatibility with common identity providers; issuers can move to ML-DSA-87. |
+| SSH `mlkem768x25519-sha256` | The only post-quantum SSH key exchange that OpenSSH and russh share; its hash is SHA-256. OpenSSH clients need version 9.9 or later. |
+| SHA-256 SSH fingerprints, RFC 7638 thumbprints, OCI digests, AWS SigV4, and the other SHA-256 uses listed in the [crate README](README.md#compatibility-and-exclusions) | The protocol or stored format defines the digest. |
+
+An outside identity provider's ML-DSA-87 key must carry its RFC 7638
+thumbprint as `kid`, because `veoveo-jose` binds each verifying key to that
+identifier.
 
 ## Backend boundary
 
 Application code owns protocol choices, authorization policy, and persisted
 formats. The backend owns cryptographic implementations and key resources.
 `CryptoBackend` provides randomness, incremental SHA-256, and AES-256-GCM;
-`ProtocolBackend` adapts Rustls, certificate signing, key import/generation, and
-JWT operations. Backend neutrality preserves explicit algorithm choices required
+`ProtocolBackend` adapts Rustls, certificate signing, key import/generation,
+ML-DSA-87 JWS, and JWT verification for outside identity providers. Backend neutrality preserves explicit algorithm choices required
 by existing protocols and stored data.
 
 Signing keys retain backend ownership and may refuse private-key export.
@@ -24,8 +80,9 @@ retains the original CA certificate in issued chains.
 
 Backend failures propagate to callers without selecting another implementation.
 Authentication failures must not expose plaintext or secret-bearing diagnostics.
-Existing ciphertext layouts, digest inputs, JWT algorithms, and protocol versions
-remain compatibility constraints when adding or changing a backend.
+Existing ciphertext layouts and digest inputs remain compatibility constraints
+when adding or changing a backend; a backend that cannot provide the profile
+refuses the operation instead of offering another algorithm.
 
 ## Selection and initialization
 

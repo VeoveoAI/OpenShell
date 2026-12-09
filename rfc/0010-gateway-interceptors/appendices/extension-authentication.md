@@ -8,7 +8,7 @@ Gateway interceptors and supervisor middleware share one implementation. The ful
 
 ## What ships in alpha
 
-The bearer-token half of the body's suggestion, not the mTLS half. The gateway attaches a short-lived, exact-audience Ed25519 JWT to `Describe`, `Evaluate`, and provider-profile snapshot calls. mTLS remains deferred hardening.
+The bearer-token half of the body's suggestion, not the mTLS half. The gateway attaches a short-lived, exact-audience ML-DSA-87 JWT to `Describe`, `Evaluate`, and provider-profile snapshot calls. mTLS remains deferred hardening.
 
 Interceptors are called only by the gateway, so every token carries `caller_kind: gateway` and no `sandbox_id`. There is no supervisor-side distribution path and no policy-based authorization step: the gateway mints its own credentials at startup from configuration and rotates them in place.
 

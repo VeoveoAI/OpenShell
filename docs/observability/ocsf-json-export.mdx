@@ -171,6 +171,7 @@ Some fields depend on the event class:
 - Process Activity records from the sandbox name the `openshell-sandbox` launcher as `actor.process`.
 - Network and HTTP Activity records for connections the sandbox runtime mediates name the process that opened the connection as `actor.process`, with its `pid` as the sandbox sees it and its start time in `created_time`. When the parent process is identified, `parent_process` carries its `pid`. A `pid` can be reused after its process exits; `pid` and `created_time` together identify one process.
 - `connection_info` carries `direction_id` and `direction`. OpenShell reports Unknown (`0`) where it does not track the direction.
+- When the egress proxy terminates TLS, it emits one Network Activity record per connection after both handshakes, with `firewall_rule.type` `tls`. The standard `tls` object holds the upstream leg's `version`, `cipher`, and `sni`. `unmapped.client_tls` and `unmapped.upstream_tls` record `version`, `key_exchange_group` (such as `MLKEM1024`), and `cipher` for the sandbox and upstream legs, because OCSF has no key-exchange group attribute.
 
 Each JSONL file line, or the payload after the stderr marker, is a complete OCSF v1.8.0 JSON object. Supervisor records identify the sandbox under `device.container` and validate against OCSF v1.8.0 without a top-level `container` exception. Here is an example of a network connection event:
 
