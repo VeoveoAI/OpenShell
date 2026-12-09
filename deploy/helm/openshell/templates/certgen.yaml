@@ -29,9 +29,10 @@ metadata:
     helm.sh/hook-weight: "-30"
     helm.sh/hook-delete-policy: before-hook-creation
 rules:
+  # certgen replaces a due or non-profile bundle in place, which needs update.
   - apiGroups: [""]
     resources: ["secrets"]
-    verbs: ["get", "create"]
+    verbs: ["get", "create", "update"]
   {{- if .Values.grpcRoute.backendTLSPolicy.enabled }}
   - apiGroups: [""]
     resources: ["configmaps"]

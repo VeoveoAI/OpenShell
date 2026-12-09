@@ -35,6 +35,34 @@ tests:
           content: "--jwt-only"
         documentIndex: 3
 
+  - it: lets the hook replace the Secrets it renews
+    template: templates/certgen.yaml
+    asserts:
+      - equal:
+          path: kind
+          value: Role
+        documentIndex: 1
+      - equal:
+          path: rules
+          value:
+            - apiGroups: [""]
+              resources: ["secrets"]
+              verbs: ["get", "create", "update"]
+        documentIndex: 1
+
+  - it: lets the JWT-only hook replace the JWT Secret it renews
+    template: templates/certgen.yaml
+    set:
+      certManager.enabled: true
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: ["secrets"]
+            verbs: ["get", "create", "update"]
+        documentIndex: 1
+
   - it: renders a Restricted-compatible securityContext on the certgen container
     template: templates/certgen.yaml
     asserts:
