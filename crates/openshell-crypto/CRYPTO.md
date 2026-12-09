@@ -16,7 +16,7 @@ material from an earlier release is regenerated or refused rather than migrated.
 
 | Area | Profile |
 | --- | --- |
-| TLS | TLS 1.3 only, with `TLS_AES_256_GCM_SHA384` only. Key-exchange groups in preference order: `MLKEM1024`, `X25519MLKEM768`, `secp384r1`. |
+| TLS | TLS 1.3 only, with `TLS_AES_256_GCM_SHA384` only. Key-exchange groups in preference order: `MLKEM1024`, `X25519MLKEM768`, `secp384r1`. Clients add `X25519` and `secp256r1` last, for an outside server that has nothing else; servers accept only the three. |
 | Certificates | ECDSA P-384 keys signed with ECDSA-SHA384. CAs last three years and renew with one year left; leaf certificates last 365 days and renew with 30 days left. Validity starts one hour early to absorb clock skew. |
 | Signatures OpenShell issues | ML-DSA-87 compact JWS (RFC 9964) through `openshell_crypto::jws`: header `alg` `ML-DSA-87`, JWK `kty` `AKP` with `pub`, and `kid` the key's RFC 7638 thumbprint. This covers sandbox session JWTs, gateway-caller and extension tokens, and the gateway JWKS. |
 | Tokens from outside identity providers | RS256, RS384, RS512, PS256, PS384, PS512, ES384, and ML-DSA-87. ES256, EdDSA, and HMAC tokens are refused. |
@@ -24,12 +24,24 @@ material from an earlier release is regenerated or refused rather than migrated.
 | Symmetric encryption and digests | AES-256-GCM. New digests use SHA-384; SHA-256 remains where a protocol or stored format fixes it. |
 
 `tls::PROTOCOL_VERSIONS` and the facade builders apply the TLS profile to every
-first-party client and listener. The gateway, CLI, and SDK install the profile
-as Rustls's process default before building any client, so tonic, reqwest, and
-kube clients that use that default negotiate the same profile. A peer that
-offers only TLS 1.2, another cipher suite, or none of the three groups fails the
-handshake. `tls::negotiated` reports the version, group, and suite of a
-completed handshake; the egress proxy logs both legs of each TLS connection it
+first-party client and listener. Server builders use `tls::provider()`, with
+only the three groups. Client builders use `tls::client_provider()`, which
+offers the same groups first and then `X25519` and `secp256r1`. A server with a
+profile group still negotiates it, because TLS 1.3 authenticates the client's
+offer; a server with only a classical group asks for it with a
+HelloRetryRequest. So a connection between two OpenShell ends lands on ML-KEM,
+and the egress proxy's upstream leg can reach a server such as GitHub's.
+
+The gateway, CLI, and SDK install `tls::provider()` as Rustls's process default
+before building any client, so listeners built without an explicit provider,
+and tonic, kube, and reqwest clients that use that default, accept or offer
+only the three groups. Reqwest clients that reach outside servers lacking them
+build their TLS with `tls::try_https_client_config` instead: the credential
+issuer's GitHub App and OAuth refresh, OAuth token grants, and the gateway's
+OIDC discovery and JWKS. A peer that offers only TLS 1.2, another cipher suite,
+or none of the three groups fails the handshake with an OpenShell server.
+`tls::negotiated` reports the version, group, and suite of a completed
+handshake; the egress proxy logs both legs of each TLS connection it
 terminates.
 
 `pki::CA_LIFETIME` and `pki::LEAF_LIFETIME` bound every certificate OpenShell
@@ -51,6 +63,7 @@ fixes them:
 | Use | Reason |
 | --- | --- |
 | `X25519MLKEM768` and `secp384r1` TLS groups | Fallbacks for peers without `MLKEM1024`; `secp384r1` alone is classical. |
+| `X25519` and `secp256r1` TLS groups | Offered last by clients, for outside servers that have no other group. GitHub's servers (`github.com`, `api.github.com`, `codeload.github.com`, `ghcr.io`, and its OIDC issuer) accept only these. OpenShell's servers never accept them. |
 | Peer certificate signatures | Verification accepts the signature algorithms of the selected Rustls provider so OpenShell can reach public services and identity providers whose certificates use RSA or P-256. |
 | Dependency-owned TLS without the process default | Clients that carry their own provider, such as the AWS SDK's STS client, negotiate their own configuration. See the [crate README](README.md#compatibility-and-exclusions). |
 | RS256 assertions to Google and GitHub (`openshell-credential-issuer`) | The token endpoints define the algorithm and the key type of the account's credential. |

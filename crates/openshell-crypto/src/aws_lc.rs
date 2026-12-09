@@ -110,9 +110,25 @@ pub fn tls_profile() -> rustls::crypto::CryptoProvider {
     }
 }
 
+/// The TLS profile for clients: the profile's groups, then `X25519` and
+/// `secp256r1` for an outside server that has nothing else, such as GitHub's.
+/// TLS 1.3 binds the offer into the handshake, so a server with a profile
+/// group still negotiates it.
+pub fn tls_client_profile() -> rustls::crypto::CryptoProvider {
+    use rustls::crypto::aws_lc_rs;
+    let mut provider = tls_profile();
+    provider
+        .kx_groups
+        .extend([aws_lc_rs::kx_group::X25519, aws_lc_rs::kx_group::SECP256R1]);
+    provider
+}
+
 impl ProtocolBackend for AwsLc {
     fn tls_provider(&self) -> rustls::crypto::CryptoProvider {
         tls_profile()
+    }
+    fn tls_client_provider(&self) -> rustls::crypto::CryptoProvider {
+        tls_client_profile()
     }
     fn generate_keypair(
         &self,

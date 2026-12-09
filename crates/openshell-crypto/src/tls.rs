@@ -6,12 +6,15 @@
 //!
 //! The default builders allow TLS 1.3 only. The AWS-LC backend's provider is the
 //! cryptography profile: `TLS_AES_256_GCM_SHA384` with `MLKEM1024`,
-//! `X25519MLKEM768`, and `secp384r1`, in that order.
+//! `X25519MLKEM768`, and `secp384r1`, in that order. Servers and the process
+//! default accept only those groups. The client builders offer them first and
+//! then `X25519` and `secp256r1`, for an outside server that has nothing else.
 
 pub mod spiffe;
 
 use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
-use std::sync::Arc;
+use rustls::pki_types::CertificateDer;
+use std::sync::{Arc, OnceLock};
 
 /// The protocol versions of every first-party TLS configuration: TLS 1.3 only.
 pub static PROTOCOL_VERSIONS: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
@@ -50,19 +53,31 @@ pub fn negotiated(connection: &rustls::CommonState) -> Option<Negotiated> {
 }
 
 /// Construct the application's TLS provider without changing the process default.
+/// Servers and the process default use it.
 #[must_use]
 pub fn provider() -> CryptoProvider {
     crate::default_context().backend().tls_provider()
 }
+
+/// Construct the application's TLS provider for clients: [`provider`]'s groups
+/// first, then the backend's classical groups for outside servers.
+#[must_use]
+pub fn client_provider() -> CryptoProvider {
+    crate::default_context().backend().tls_client_provider()
+}
+
+/// Whether [`ensure_default_provider`] installed [`provider`] as the process
+/// default, rather than finding one an embedder or dependency installed.
+static INSTALLED_DEFAULT: OnceLock<bool> = OnceLock::new();
 
 /// Ensure a provider is available, preserving a host application's existing choice.
 ///
 /// Returns the actual installed provider, including when another thread wins the
 /// installation race. Callers must not infer backend identity from this operation.
 pub fn ensure_default_provider() -> &'static Arc<CryptoProvider> {
-    if CryptoProvider::get_default().is_none() {
-        let _ = provider().install_default();
-    }
+    INSTALLED_DEFAULT.get_or_init(|| {
+        CryptoProvider::get_default().is_none() && provider().install_default().is_ok()
+    });
     CryptoProvider::get_default().expect("a crypto provider was installed")
 }
 
@@ -95,7 +110,26 @@ pub fn configuration_provider() -> Arc<CryptoProvider> {
     }
 }
 
-/// Fallible TLS 1.3 client builder using the same provider as key loading and verifiers.
+/// Provider for `OpenShell` client configurations.
+///
+/// [`client_provider`] when a context was explicitly selected or this crate
+/// installed the process default; otherwise the embedder's installed provider,
+/// as [`configuration_provider`] preserves it. Its verification and key-loading
+/// algorithms are the same as [`configuration_provider`]'s.
+#[must_use]
+pub fn client_configuration_provider() -> Arc<CryptoProvider> {
+    if crate::explicitly_selected() {
+        return Arc::new(client_provider());
+    }
+    let installed = ensure_default_provider();
+    if INSTALLED_DEFAULT.get() == Some(&true) {
+        Arc::new(client_provider())
+    } else {
+        installed.clone()
+    }
+}
+
+/// Fallible TLS 1.3 client builder using [`client_configuration_provider`].
 ///
 /// Returns a configuration error if the selected provider has no usable cipher
 /// suites or key-exchange groups. Does not change providers or protocol policy.
@@ -108,8 +142,39 @@ pub fn try_client_builder()
 pub fn try_client_builder_with_protocol_versions(
     versions: &[&'static rustls::SupportedProtocolVersion],
 ) -> Result<rustls::ConfigBuilder<rustls::ClientConfig, rustls::WantsVerifier>, rustls::Error> {
-    rustls::ClientConfig::builder_with_provider(configuration_provider())
+    rustls::ClientConfig::builder_with_provider(client_configuration_provider())
         .with_protocol_versions(versions)
+}
+
+/// A client configuration for an HTTPS library that takes a prepared one.
+///
+/// With reqwest's `use_preconfigured_tls`, a client reaches outside servers
+/// with [`try_client_builder`]'s groups instead of the process default's. The
+/// configuration trusts the platform's native roots and `extra_roots`, sends no
+/// client certificate, and offers ALPN `http/1.1`.
+///
+/// Returns an error if the provider cannot build a configuration, an extra root
+/// is invalid, or the platform has native roots of which none is usable.
+pub fn try_https_client_config(
+    extra_roots: impl IntoIterator<Item = CertificateDer<'static>>,
+) -> Result<rustls::ClientConfig, rustls::Error> {
+    let mut roots = rustls::RootCertStore::empty();
+    let native = rustls_native_certs::load_native_certs();
+    let found = native.certs.len();
+    let (added, _) = roots.add_parsable_certificates(native.certs);
+    if found > 0 && added == 0 {
+        return Err(rustls::Error::General(
+            "no usable native root certificates".to_string(),
+        ));
+    }
+    for root in extra_roots {
+        roots.add(root)?;
+    }
+    let mut config = try_client_builder()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(config)
 }
 
 /// Fallible TLS 1.3 server builder using the selected configuration provider.

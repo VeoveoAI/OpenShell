@@ -997,6 +997,9 @@ mod tests {
         upstream_config: Arc<ClientConfig>,
         client_config: Arc<ClientConfig>,
         upstream_cache: CertCache,
+        /// The only key-exchange group the upstream accepts, like GitHub's
+        /// servers; `None` for an upstream with the profile.
+        upstream_group: Option<rustls::NamedGroup>,
         /// What the client and upstream legs of the last tunnel negotiated.
         last_legs: Mutex<
             Option<(
@@ -1032,13 +1035,30 @@ mod tests {
                 upstream_config,
                 client_config: Arc::new(client_config),
                 upstream_cache: CertCache::new(upstream_ca),
+                upstream_group: None,
                 last_legs: Mutex::new(None),
+            }
+        }
+
+        fn with_upstream_group(group: rustls::NamedGroup) -> Self {
+            Self {
+                upstream_group: Some(group),
+                ..Self::new()
             }
         }
 
         fn upstream_acceptor(&self, hostname: &str, protocols: &[&[u8]]) -> TlsAcceptor {
             let leaf = self.upstream_cache.get_or_generate(hostname).unwrap();
-            let mut config = openshell_crypto::tls::server_builder()
+            let builder =
+                self.upstream_group
+                    .map_or_else(openshell_crypto::tls::server_builder, |group| {
+                        let mut provider = openshell_crypto::tls::client_provider();
+                        provider.kx_groups.retain(|kx| kx.name() == group);
+                        rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+                            .with_protocol_versions(openshell_crypto::tls::PROTOCOL_VERSIONS)
+                            .unwrap()
+                    });
+            let mut config = builder
                 .with_no_client_auth()
                 .with_single_cert(leaf.cert_chain.clone(), leaf.private_key.clone_key())
                 .unwrap();
@@ -1119,6 +1139,48 @@ mod tests {
             assert_eq!(leg.version, "1.3");
             assert_eq!(leg.group.as_deref(), Some("MLKEM1024"));
             assert_eq!(leg.cipher.as_deref(), Some("TLS_AES_256_GCM_SHA384"));
+        }
+    }
+
+    #[test]
+    fn upstream_config_offers_the_classical_groups_after_the_profile() {
+        let config = build_upstream_client_config("").unwrap();
+        let groups: Vec<_> = config
+            .crypto_provider()
+            .kx_groups
+            .iter()
+            .map(|group| group.name())
+            .collect();
+        assert_eq!(
+            groups,
+            [
+                rustls::NamedGroup::MLKEM1024,
+                rustls::NamedGroup::X25519MLKEM768,
+                rustls::NamedGroup::secp384r1,
+                rustls::NamedGroup::X25519,
+                rustls::NamedGroup::secp256r1,
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn upstream_leg_reaches_an_upstream_with_only_classical_groups() {
+        for (group, name) in [
+            (rustls::NamedGroup::X25519, "X25519"),
+            (rustls::NamedGroup::secp256r1, "secp256r1"),
+        ] {
+            let fixture = AlpnFixture::with_upstream_group(group);
+            fixture
+                .negotiate("api.github.example", &[b"http/1.1"], &[b"http/1.1"], false)
+                .await
+                .expect("an upstream with only classical groups must stay reachable");
+            let (client, upstream) = fixture.last_legs.lock().unwrap().take().unwrap();
+            // The sandbox leg ends at the proxy, which keeps the profile.
+            assert_eq!(client.unwrap().group.as_deref(), Some("MLKEM1024"));
+            let upstream = upstream.unwrap();
+            assert_eq!(upstream.version, "1.3");
+            assert_eq!(upstream.group.as_deref(), Some(name));
+            assert_eq!(upstream.cipher.as_deref(), Some("TLS_AES_256_GCM_SHA384"));
         }
     }
 

@@ -655,8 +655,13 @@ async fn request_token(
     if secret_bound {
         ensure_endpoint_allowed(parsed.as_str(), endpoint_allowlists)?;
     }
-    openshell_crypto::tls::ensure_default_provider();
-    let mut client = reqwest::Client::builder().timeout(Duration::from_secs(30));
+    // Token endpoints include GitHub's, which takes only X25519 and P-256:
+    // offer them after the profile.
+    let tls = openshell_crypto::tls::try_https_client_config([])
+        .map_err(|e| Status::internal(format!("build refresh HTTP client failed: {e}")))?;
+    let mut client = reqwest::Client::builder()
+        .use_preconfigured_tls(tls)
+        .timeout(Duration::from_secs(30));
     if secret_bound {
         client = client.redirect(reqwest::redirect::Policy::none());
     }

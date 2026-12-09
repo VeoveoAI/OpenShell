@@ -42,10 +42,11 @@ impl TokenGrantClient {
     ///
     /// Construction errors contain no TLS configuration or dependency source.
     pub fn new() -> Result<Self, TokenGrantFailure> {
-        Self::builder()
-            .build()
+        Self::builder(Vec::new())
+            .ok()
+            .and_then(|builder| builder.build().ok())
             .map(|client| Self { client })
-            .map_err(|_| {
+            .ok_or_else(|| {
                 TokenGrantFailure::new(
                     TokenGrantFailureKind::Configuration,
                     TokenGrantStage::Configuration,
@@ -53,15 +54,19 @@ impl TokenGrantClient {
             })
     }
 
-    fn builder() -> reqwest::ClientBuilder {
-        // A process may already have installed this provider. Installation is
-        // idempotent for this caller and never relaxes peer authentication.
-        openshell_crypto::tls::ensure_default_provider();
-        reqwest::Client::builder()
+    /// Token endpoints are outside servers that may take only X25519 or P-256,
+    /// so the client offers them after the profile. It trusts the platform's
+    /// roots and `extra_roots`; peer authentication is never relaxed.
+    fn builder(
+        extra_roots: Vec<rustls::pki_types::CertificateDer<'static>>,
+    ) -> Result<reqwest::ClientBuilder, rustls::Error> {
+        let tls = openshell_crypto::tls::try_https_client_config(extra_roots)?;
+        Ok(reqwest::Client::builder()
+            .use_preconfigured_tls(tls)
             .timeout(TOKEN_SERVICE_REQUEST_TIMEOUT)
             .connect_timeout(TOKEN_SERVICE_REQUEST_TIMEOUT)
             .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
+            .redirect(reqwest::redirect::Policy::none()))
     }
 }
 
@@ -465,7 +470,8 @@ mod tests {
 
     fn test_client() -> TokenGrantClient {
         TokenGrantClient {
-            client: TokenGrantClient::builder()
+            client: TokenGrantClient::builder(Vec::new())
+                .expect("test TLS")
                 .timeout(Duration::from_secs(5))
                 .build()
                 .expect("test client"),
@@ -580,8 +586,8 @@ mod tests {
             send_response(&mut stream, &status, &body).await;
             request
         });
-        let client = TokenGrantClient::builder()
-            .add_root_certificate(reqwest::Certificate::from_der(ca.der()).expect("CA"))
+        let client = TokenGrantClient::builder(vec![ca.der().clone()])
+            .expect("trusted test TLS")
             .build()
             .expect("trusted test client");
         (
@@ -730,7 +736,8 @@ mod tests {
                 let _ = wait.await;
             });
             let client = TokenGrantClient {
-                client: TokenGrantClient::builder()
+                client: TokenGrantClient::builder(Vec::new())
+                    .expect("test TLS")
                     .timeout(Duration::from_millis(100))
                     .build()
                     .expect("timeout client"),

@@ -133,7 +133,7 @@ An allowed HTTPS connection:
 OCSF NET:OPEN [INFO] ALLOWED /usr/bin/curl(58) -> api.github.com:443 [policy:github_api engine:opa]
 ```
 
-The proxy terminating TLS on that connection for L7 inspection, after both handshakes. The JSON record carries the negotiated version, key-exchange group, and cipher suite of each leg:
+The proxy terminating TLS on that connection for L7 inspection, after both handshakes. The JSON record carries the negotiated version, key-exchange group, and cipher suite of each leg. The upstream leg uses `X25519` or `secp256r1` only with a server that has no ML-KEM or P-384 group, such as GitHub's:
 
 ```text
 OCSF NET:OPEN [INFO] ALLOWED /usr/bin/curl(58) -> api.github.com:443 [policy:github_api engine:tls]

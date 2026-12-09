@@ -2365,6 +2365,7 @@ dependencies = [
  "pem 3.0.6",
  "rcgen",
  "rustls",
+ "rustls-native-certs",
  "serde",
  "serde_json",
  "sqlx",

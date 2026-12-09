@@ -4940,6 +4940,7 @@ dependencies = [
  "pem 3.0.6",
  "rcgen",
  "rustls",
+ "rustls-native-certs",
  "rustls-openssl",
  "serde",
  "serde_json",

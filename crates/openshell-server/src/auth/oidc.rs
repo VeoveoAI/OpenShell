@@ -679,32 +679,36 @@ impl JwksCache {
     /// Create a new JWKS cache, discovering the JWKS URI and fetching the
     /// initial key set.
     pub async fn new(config: &OidcConfig) -> Result<Self, String> {
-        openshell_crypto::tls::ensure_default_provider();
-        let mut http_builder = Client::builder()
-            // A configured issuer CA augments these roots; it must not replace
-            // trust for unrelated public HTTPS endpoints used by the gateway.
-            .tls_built_in_root_certs(true)
-            .timeout(Duration::from_secs(10))
-            .redirect(reqwest::redirect::Policy::none());
+        use rustls::pki_types::pem::PemObject as _;
+
+        let mut issuer_roots = Vec::new();
         if let Some(ca_bundle) = config.ca_bundle.as_deref() {
             let pem = read_oidc_ca_bundle(ca_bundle).await?;
-            let certificates = reqwest::Certificate::from_pem_bundle(&pem).map_err(|error| {
-                format!(
-                    "failed to parse OIDC CA bundle '{}': {error}",
-                    ca_bundle.display()
-                )
-            })?;
-            if certificates.is_empty() {
+            issuer_roots = rustls::pki_types::CertificateDer::pem_slice_iter(&pem)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| {
+                    format!(
+                        "failed to parse OIDC CA bundle '{}': invalid certificate encoding",
+                        ca_bundle.display()
+                    )
+                })?;
+            if issuer_roots.is_empty() {
                 return Err(format!(
                     "OIDC CA bundle '{}' contains no certificates",
                     ca_bundle.display()
                 ));
             }
-            for certificate in certificates {
-                http_builder = http_builder.add_root_certificate(certificate);
-            }
         }
-        let http = http_builder
+        // A configured issuer CA augments the platform roots; it must not
+        // replace trust for unrelated public HTTPS endpoints used by the
+        // gateway. Issuers are outside servers that may take only X25519 or
+        // P-256, such as GitHub's, so the client offers them after the profile.
+        let tls = openshell_crypto::tls::try_https_client_config(issuer_roots)
+            .map_err(|e| format!("failed to create HTTP client: {e}"))?;
+        let http = Client::builder()
+            .use_preconfigured_tls(tls)
+            .timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| format!("failed to create HTTP client: {e}"))?;
 

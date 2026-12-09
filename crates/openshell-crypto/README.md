@@ -204,16 +204,23 @@ same context succeeds; installing a different context fails even if names match.
 There is no live backend switching. Independent contexts can be used without
 changing process state, including in contract tests.
 
-`tls::provider()` constructs the selected context's provider.
+`tls::provider()` constructs the selected context's provider, which servers and
+the process default use. `tls::client_provider()` constructs its client
+provider: `ProtocolBackend::tls_client_provider`, which by default is the same
+provider and for AWS-LC adds `X25519` and `secp256r1` after the profile's groups.
 `tls::ensure_default_provider()` retains an existing Rustls process default and
 returns it; it does not attest ownership. Directly constructed OpenShell TLS
 configurations use the facade provider, including the CLI health-check connector.
 The dependency-owned clients listed below retain their own selection paths.
 If a context was explicitly selected before facade use, these configurations use
 that context even if another library already initialized Rustls. Otherwise they
-preserve an embedder's installed provider. Key loading, custom verification
+preserve an embedder's installed provider. Client configurations use the client
+provider when a context was explicitly selected or `ensure_default_provider()`
+installed the process default itself. Key loading, custom verification
 algorithms, and the gateway client-certificate verifier use the same
-configuration-provider policy.
+configuration-provider policy. `tls::try_https_client_config` builds a client
+configuration from the client provider and the platform's native roots for
+reqwest's `use_preconfigured_tls`.
 Explicit protocol-version constraints remain unchanged. A provider incompatible
 with the requested versions fails during construction rather than falling back.
 This rule controls first-party configs; it cannot override dependency-owned TLS.
@@ -269,7 +276,7 @@ not a whole-application crypto coverage claim:
 
 | Remaining use | Current scope and follow-up |
 | --- | --- |
-| Reqwest clients (OIDC/JWKS, token exchange, provider refresh, Vault, token grants, telemetry) | These use Rustls's process-default provider after ensuring one exists; they do not necessarily honor an explicitly selected `CryptoContext`. The OpenSSL follow-up must supply compatible preconfigured TLS or another supported transport integration and test actual provider use. |
+| Reqwest clients (CLI and SDK OIDC login, Vault, Azure workload identity, provider-profile fetch, telemetry) | These use Rustls's process-default provider after ensuring one exists; they do not necessarily honor an explicitly selected `CryptoContext`. The gateway's OIDC/JWKS client, OAuth token grants, and provider refresh use `tls::try_https_client_config` instead. The OpenSSL follow-up must supply compatible preconfigured TLS or another supported transport integration and test actual provider use. |
 | OTLP gRPC export TLS (`openshell-otel`, the supervisor's agent trace relay) | Tonic's `ClientTlsConfig` verifies collectors and signs for client certificates with Rustls's process-default provider, as other first-party tonic clients do. OTLP/HTTP export builds its configuration through `openshell_crypto::tls::try_client_builder`. The OpenSSL follow-up must move the gRPC path to a preconfigured connector before claiming selected-backend coverage. |
 | Kubernetes client TLS (`kube-client` 0.99) | The AWS-LC-enabled client attempts to install AWS-LC as the Rustls process default. It does not consult `CryptoContext`; the OpenSSL follow-up must adapt this transport before claiming selected-backend coverage. |
 | Outer-fence evidence digest (`openshell-isolation-interface::contract`) | The digest binds generation and native enforcement evidence using `sha2` through `Sha256Digest::compute`. This security-relevant hash remains outside facade dispatch and must be migrated with failure propagation before claiming exclusive backend ownership. |

@@ -154,8 +154,11 @@ pub(super) async fn mint(state: &MintRequest) -> Result<MintedCredential, Refres
     super::ensure_endpoint_allowed(url.as_str(), &state.secret_endpoint_allowlists)?;
     let assertion = sign_assertion(&state.material)?;
 
-    openshell_crypto::tls::ensure_default_provider();
+    // GitHub's servers take only X25519 and P-256: offer them after the profile.
+    let tls = openshell_crypto::tls::try_https_client_config([])
+        .map_err(|_| Status::internal("build GitHub App HTTP client failed"))?;
     let client = reqwest::Client::builder()
+        .use_preconfigured_tls(tls)
         .timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none())
         .user_agent("OpenShell")

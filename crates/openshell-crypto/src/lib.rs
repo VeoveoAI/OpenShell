@@ -115,7 +115,14 @@ pub trait CryptoBackend: Send + Sync {
 /// Keys retain backend ownership; protocol parameters do not expose AWS-LC types.
 pub trait ProtocolBackend: CryptoBackend {
     /// Construct the full TLS provider, including certificate verification.
+    /// Servers and the process default use it.
     fn tls_provider(&self) -> rustls::crypto::CryptoProvider;
+    /// Construct the TLS provider for clients: the server provider's groups
+    /// first, then any classical groups for outside servers that have nothing
+    /// else. A backend without such groups offers its server provider.
+    fn tls_client_provider(&self) -> rustls::crypto::CryptoProvider {
+        self.tls_provider()
+    }
     /// Generate a key for the requested certificate/JWT algorithm.
     fn generate_keypair(
         &self,
