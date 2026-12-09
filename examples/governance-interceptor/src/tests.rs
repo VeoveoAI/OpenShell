@@ -91,12 +91,6 @@ fn policy_state(service: &GovernanceInterceptorService) -> PolicyState {
     service.current_policy_state()
 }
 
-fn jwt_header(service: &GovernanceInterceptorService) -> Header {
-    let mut header = Header::new(Algorithm::EdDSA);
-    header.kid = Some(service.policy_signer.kid().to_string());
-    header
-}
-
 #[test]
 fn evaluation_requires_a_phase_payload() {
     let service = service();
@@ -509,12 +503,11 @@ fn policy_signature_rejects_legacy_hash_algorithm() {
         hash_algorithm: "openshell-governance-protobuf-sha256-v1".to_string(),
         policy_sha256: state.policy_hash.clone(),
     };
-    let token = encode(
-        &jwt_header(&service),
-        &claims,
-        &service.policy_signer.encoding_key,
-    )
-    .unwrap();
+    let token = service
+        .policy_signer
+        .signing_key
+        .sign(None, &claims)
+        .unwrap();
 
     let error = service
         .policy_signer
@@ -548,18 +541,19 @@ fn profile_signature_rejects_missing_hash_algorithm() {
         profile_id: profile.id.clone(),
         profile_sha256: profile_hash.clone(),
     };
-    let token = encode(
-        &jwt_header(&service),
-        &claims,
-        &service.policy_signer.encoding_key,
-    )
-    .unwrap();
+    let token = service
+        .policy_signer
+        .signing_key
+        .sign(None, &claims)
+        .unwrap();
 
     let error = service
         .policy_signer
         .verify_profile_signature(&token, &profile.id, profile_hash)
         .unwrap_err();
-    assert!(error.contains("missing field `hash_algorithm`"));
+    // The facade's errors never echo token contents, so the claims mismatch is
+    // reported without naming the missing field.
+    assert!(error.contains("the JWS payload is not the expected claims"));
 }
 
 #[test]

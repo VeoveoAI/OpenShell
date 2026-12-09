@@ -36,8 +36,7 @@ mod session {
     use std::sync::Arc;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, decode_header};
-    use openshell_crypto::jwt::{decode, encode};
+    use openshell_crypto::jws::{self, SigningKey, Validation, VerifyingKey};
     use serde::{Deserialize, Serialize};
     use uuid::Uuid;
     use zeroize::Zeroizing;
@@ -811,9 +810,10 @@ mod session {
         }
     }
 
-    /// Gateway-side issuer shared by both token profiles.
+    /// Gateway-side issuer shared by both token profiles. Tokens are ML-DSA-87
+    /// compact JWS whose `kid` is the signing key's RFC 7638 thumbprint.
     pub struct SessionJwtIssuer {
-        encoding_key: EncodingKey,
+        signing_key: SigningKey,
         key_id: String,
         issuer: String,
         ttl: Option<Duration>,
@@ -832,23 +832,27 @@ mod session {
     }
 
     impl SessionJwtIssuer {
-        pub fn from_ed25519_pem(
+        /// Load an ML-DSA-87 PKCS#8 `PRIVATE KEY` PEM. `key_id` must be the
+        /// key's RFC 7638 thumbprint, the `kid` every token carries.
+        pub fn from_pkcs8_pem(
             signing_key_pem: &[u8],
             key_id: impl Into<String>,
             gateway_id: &str,
             ttl: Option<Duration>,
             clock: Arc<dyn JwtClock>,
         ) -> Result<Self, SessionJwtError> {
-            install_crypto_provider();
             if let Some(ttl) = ttl {
                 validate_ttl(ttl)?;
             }
             let key_id = validate_key_id(key_id.into())?;
             let gateway_id = validate_gateway_id(gateway_id)?;
-            let encoding_key = EncodingKey::from_ed_pem(signing_key_pem)
+            let signing_key = SigningKey::from_pkcs8_pem(signing_key_pem)
                 .map_err(|_| SessionJwtError::InvalidSigningKey)?;
+            if signing_key.key_id() != key_id {
+                return Err(SessionJwtError::InvalidKeyId);
+            }
             Ok(Self {
-                encoding_key,
+                signing_key,
                 key_id,
                 issuer: format!("{GATEWAY_ISSUER_PREFIX}{gateway_id}"),
                 ttl,
@@ -929,10 +933,9 @@ mod session {
                 jti: token_id.to_string(),
                 component: SessionComponent::OpenShellSupervisor,
             };
-            let mut header = Header::new(Algorithm::EdDSA);
-            header.kid = Some(self.key_id.clone());
-            header.typ = Some(SUPERVISOR_JWT_TYPE.to_string());
-            let token = encode(&header, &claims, &self.encoding_key)
+            let token = self
+                .signing_key
+                .sign(Some(SUPERVISOR_JWT_TYPE), &claims)
                 .map_err(|_| SessionJwtError::SigningFailed)?;
             Ok(MintedSessionToken {
                 token: SecretJwt::parse(token)?,
@@ -972,10 +975,9 @@ mod session {
                 owner: takeover.owner.clone(),
                 component: SessionComponent::OpenShellSupervisor,
             };
-            let mut header = Header::new(Algorithm::EdDSA);
-            header.kid = Some(self.key_id.clone());
-            header.typ = Some(SUPERVISOR_TAKEOVER_JWT_TYPE.to_string());
-            let token = encode(&header, &claims, &self.encoding_key)
+            let token = self
+                .signing_key
+                .sign(Some(SUPERVISOR_TAKEOVER_JWT_TYPE), &claims)
                 .map_err(|_| SessionJwtError::SigningFailed)?;
             Ok(MintedSessionToken {
                 token: SecretJwt::parse(token)?,
@@ -1006,10 +1008,9 @@ mod session {
                 auth_epoch: identity.auth_epoch,
                 component: SessionComponent::OpenShellSupervisor,
             };
-            let mut header = Header::new(Algorithm::EdDSA);
-            header.kid = Some(self.key_id.clone());
-            header.typ = Some(profile.token_type().to_string());
-            let token = encode(&header, &claims, &self.encoding_key)
+            let token = self
+                .signing_key
+                .sign(Some(profile.token_type()), &claims)
                 .map_err(|_| SessionJwtError::SigningFailed)?;
             Ok(MintedSessionToken {
                 token: SecretJwt::parse(token)?,
@@ -1019,7 +1020,8 @@ mod session {
         }
     }
 
-    /// One accepted public key from the immutable sandbox verification bundle.
+    /// One accepted public key from the immutable sandbox verification bundle:
+    /// an ML-DSA-87 `PUBLIC KEY` PEM (RFC 9881) and its RFC 7638 thumbprint.
     #[derive(Clone, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     pub struct SessionVerificationKey {
@@ -1029,7 +1031,7 @@ mod session {
 
     /// Strict verifier used by either the gateway or the Sandbox Protocol.
     pub struct SessionJwtVerifier {
-        keys: BTreeMap<String, DecodingKey>,
+        keys: BTreeMap<String, VerifyingKey>,
         issuer: String,
         profile: SessionTokenProfile,
         clock: Arc<dyn JwtClock>,
@@ -1063,7 +1065,6 @@ mod session {
             keys: impl IntoIterator<Item = SessionVerificationKey>,
             clock: Arc<dyn JwtClock>,
         ) -> Result<Self, SessionJwtError> {
-            install_crypto_provider();
             let gateway_id = validate_gateway_id(gateway_id)?;
             Ok(Self {
                 keys: parse_verification_keys(keys)?,
@@ -1175,7 +1176,7 @@ mod session {
     /// Strict gateway-side verifier of supervisor tokens. Accepts only the
     /// supervisor profile signed by this gateway for this gateway.
     pub struct SupervisorJwtVerifier {
-        keys: BTreeMap<String, DecodingKey>,
+        keys: BTreeMap<String, VerifyingKey>,
         issuer: String,
         subject: String,
         clock: Arc<dyn JwtClock>,
@@ -1197,7 +1198,6 @@ mod session {
             keys: impl IntoIterator<Item = SessionVerificationKey>,
             clock: Arc<dyn JwtClock>,
         ) -> Result<Self, SessionJwtError> {
-            install_crypto_provider();
             let gateway_id = validate_gateway_id(gateway_id)?;
             Ok(Self {
                 keys: parse_verification_keys(keys)?,
@@ -1240,13 +1240,17 @@ mod session {
 
     fn parse_verification_keys(
         keys: impl IntoIterator<Item = SessionVerificationKey>,
-    ) -> Result<BTreeMap<String, DecodingKey>, SessionJwtError> {
+    ) -> Result<BTreeMap<String, VerifyingKey>, SessionJwtError> {
         let mut parsed = BTreeMap::new();
         for key in keys {
             let key_id = validate_key_id(key.key_id)?;
-            let decoding_key = DecodingKey::from_ed_pem(&key.public_key_pem)
+            let verifying_key = VerifyingKey::from_spki_pem(&key.public_key_pem)
                 .map_err(|_| SessionJwtError::InvalidVerificationKey)?;
-            if parsed.insert(key_id, decoding_key).is_some() {
+            // Tokens name their key by thumbprint; a bundle entry must agree.
+            if verifying_key.key_id() != key_id {
+                return Err(SessionJwtError::InvalidVerificationKey);
+            }
+            if parsed.insert(key_id, verifying_key).is_some() {
                 return Err(SessionJwtError::DuplicateKeyId);
             }
         }
@@ -1256,18 +1260,19 @@ mod session {
         Ok(parsed)
     }
 
-    /// Check the header (`EdDSA` only, exact `typ`, known `kid`) and the
+    /// Check the header (`ML-DSA-87` only, exact `typ`, known `kid`) and the
     /// signature, then decode the claims. Time and audience are validated by
-    /// the caller against its own clock and profile.
+    /// the caller against its own clock and profile. The header is read
+    /// without interpreting `alg`, so a token of another algorithm is refused
+    /// here rather than failing to parse.
     fn decode_signed<T: serde::de::DeserializeOwned>(
-        keys: &BTreeMap<String, DecodingKey>,
+        keys: &BTreeMap<String, VerifyingKey>,
         token: &str,
         token_type: &str,
         required_claims: &[&str],
     ) -> Result<T, SessionJwtError> {
-        install_crypto_provider();
-        let header = decode_header(token).map_err(|_| SessionJwtError::InvalidToken)?;
-        if header.alg != Algorithm::EdDSA {
+        let header = jws::decode_header(token).map_err(|_| SessionJwtError::InvalidToken)?;
+        if header.alg != jws::ALGORITHM {
             return Err(SessionJwtError::WrongAlgorithm);
         }
         if header.typ.as_deref() != Some(token_type) {
@@ -1275,14 +1280,14 @@ mod session {
         }
         let key_id = header.kid.ok_or(SessionJwtError::MissingKeyId)?;
         let key = keys.get(&key_id).ok_or(SessionJwtError::UnknownKeyId)?;
-        let mut validation = Validation::new(Algorithm::EdDSA);
-        validation.algorithms = vec![Algorithm::EdDSA];
-        validation.validate_exp = false;
-        validation.validate_aud = false;
+        let mut validation = Validation {
+            validate_exp: false,
+            validate_aud: false,
+            ..Validation::default()
+        };
         validation.set_required_spec_claims(required_claims);
-        Ok(decode::<T>(token, key, &validation)
-            .map_err(|_| SessionJwtError::InvalidToken)?
-            .claims)
+        key.decode::<T>(token, &validation)
+            .map_err(|_| SessionJwtError::InvalidToken)
     }
 
     /// Shared lifetime rules: not issued in the future, and when expiring,
@@ -1333,9 +1338,9 @@ mod session {
         DuplicateKeyId,
         #[error("at least one verification key is required")]
         NoVerificationKeys,
-        #[error("Ed25519 signing key is invalid")]
+        #[error("ML-DSA-87 signing key is invalid")]
         InvalidSigningKey,
-        #[error("Ed25519 verification key is invalid")]
+        #[error("ML-DSA-87 verification key is invalid")]
         InvalidVerificationKey,
         #[error("session token lifetime must be non-expiring or between 60 and 3600 seconds")]
         InvalidLifetime,
@@ -1349,7 +1354,7 @@ mod session {
         TokenUnavailable,
         #[error("session token is invalid")]
         InvalidToken,
-        #[error("session token algorithm must be EdDSA")]
+        #[error("session token algorithm must be ML-DSA-87")]
         WrongAlgorithm,
         #[error("session token type is invalid")]
         WrongTokenType,
@@ -1369,10 +1374,6 @@ mod session {
         IssuedInFuture,
         #[error("session token has expired")]
         Expired,
-    }
-
-    fn install_crypto_provider() {
-        openshell_crypto::install_jwt_provider();
     }
 
     fn validate_ttl(ttl: Duration) -> Result<(), SessionJwtError> {
@@ -1476,9 +1477,7 @@ mod tests {
     mod session_tests {
         use std::sync::Arc;
 
-        use jsonwebtoken::{Algorithm, EncodingKey, Header};
-        use openshell_crypto::jwt::encode;
-        use rcgen::PKCS_ED25519;
+        use openshell_crypto::jws::{self, SigningKey};
         use serde::Serialize;
 
         use super::super::session::*;
@@ -1494,28 +1493,65 @@ mod tests {
             }
         }
 
+        struct TestKey {
+            signing: SigningKey,
+            pem: String,
+            public_key_pem: Vec<u8>,
+            key_id: String,
+        }
+
+        impl TestKey {
+            fn verification_key(&self) -> SessionVerificationKey {
+                SessionVerificationKey {
+                    key_id: self.key_id.clone(),
+                    public_key_pem: self.public_key_pem.clone(),
+                }
+            }
+        }
+
+        fn test_key() -> TestKey {
+            let (signing, pkcs8) = SigningKey::generate().expect("generate ML-DSA-87 key");
+            let public_key_pem = signing
+                .verifying_key()
+                .expect("verifying key")
+                .spki_pem()
+                .into_bytes();
+            TestKey {
+                key_id: signing.key_id().to_string(),
+                pem: jws::pkcs8_pem(&pkcs8).to_string(),
+                public_key_pem,
+                signing,
+            }
+        }
+
         fn fixture() -> (
             SessionJwtIssuer,
             SessionJwtVerifier,
             SessionJwtVerifier,
             SandboxRuntimeIdentity,
         ) {
-            let key = openshell_crypto::pki::generate_keypair_for(&PKCS_ED25519)
-                .expect("generate Ed25519 key");
-            let public_key_pem = key.public_key_pem().into_bytes();
+            let (issuer, gateway, sandbox, identity, _) = fixture_with_key();
+            (issuer, gateway, sandbox, identity)
+        }
+
+        fn fixture_with_key() -> (
+            SessionJwtIssuer,
+            SessionJwtVerifier,
+            SessionJwtVerifier,
+            SandboxRuntimeIdentity,
+            TestKey,
+        ) {
+            let test_key = test_key();
             let clock: Arc<dyn JwtClock> = Arc::new(FixedClock(1_900_000_000));
-            let issuer = SessionJwtIssuer::from_ed25519_pem(
-                key.serialize_pem().unwrap().as_bytes(),
-                "current",
+            let issuer = SessionJwtIssuer::from_pkcs8_pem(
+                test_key.pem.as_bytes(),
+                &test_key.key_id,
                 "test",
                 Some(DEFAULT_SESSION_TOKEN_TTL),
                 clock.clone(),
             )
             .expect("issuer");
-            let key = || SessionVerificationKey {
-                key_id: "current".to_string(),
-                public_key_pem: public_key_pem.clone(),
-            };
+            let key = || test_key.verification_key();
             let gateway = SessionJwtVerifier::new(
                 "test",
                 SessionTokenProfile::Gateway,
@@ -1532,7 +1568,7 @@ mod tests {
                     .expect("runtime generation"),
                 auth_epoch: CredentialEpoch::new(1).expect("auth epoch"),
             };
-            (issuer, gateway, sandbox, identity)
+            (issuer, gateway, sandbox, identity, test_key)
         }
 
         #[test]
@@ -1568,24 +1604,23 @@ mod tests {
                 .expect("supervisor token");
             assert_eq!(minted.expires_at, 1_900_000_000 + 900);
 
-            let key = openshell_crypto::pki::generate_keypair_for(&PKCS_ED25519).unwrap();
-            let public_key_pem = key.public_key_pem().into_bytes();
+            let other = test_key();
             let clock: Arc<dyn JwtClock> = Arc::new(FixedClock(1_900_000_000));
-            // A verifier holding a different key under the same key ID sees a
-            // signature failure, not a key lookup failure.
-            let verification_key = |pem: Vec<u8>| SessionVerificationKey {
-                key_id: "current".to_string(),
-                public_key_pem: pem,
-            };
-            let wrong_key = SupervisorJwtVerifier::new(
-                "test",
-                [verification_key(public_key_pem)],
-                clock.clone(),
-            )
-            .expect("verifier");
+            // Key IDs are key thumbprints, so a verifier holding a different key
+            // does not know the token's key.
+            let wrong_key =
+                SupervisorJwtVerifier::new("test", [other.verification_key()], clock.clone())
+                    .expect("verifier");
             assert_eq!(
                 wrong_key.verify(minted.token.expose_secret()),
-                Err(SessionJwtError::InvalidToken)
+                Err(SessionJwtError::UnknownKeyId)
+            );
+            // A bundle entry cannot name a key by another key's thumbprint.
+            let mut mislabeled = other.verification_key();
+            mislabeled.key_id = issuer_key_id(&minted);
+            assert_eq!(
+                SupervisorJwtVerifier::new("test", [mislabeled], clock.clone()).unwrap_err(),
+                SessionJwtError::InvalidVerificationKey
             );
 
             // Session verifiers refuse the supervisor profile and the supervisor
@@ -1625,17 +1660,12 @@ mod tests {
 
         #[test]
         fn supervisor_tokens_verify_only_for_their_gateway_and_lifetime() {
-            let key = openshell_crypto::pki::generate_keypair_for(&PKCS_ED25519).unwrap();
-            let public_key_pem = key.public_key_pem().into_bytes();
-            let signing_pem = key.serialize_pem().unwrap();
-            let verification_key = || SessionVerificationKey {
-                key_id: "current".to_string(),
-                public_key_pem: public_key_pem.clone(),
-            };
+            let key = test_key();
+            let verification_key = || key.verification_key();
             let issuer = |gateway_id: &str, now: i64| {
-                SessionJwtIssuer::from_ed25519_pem(
-                    signing_pem.as_bytes(),
-                    "current",
+                SessionJwtIssuer::from_pkcs8_pem(
+                    key.pem.as_bytes(),
+                    &key.key_id,
                     gateway_id,
                     Some(std::time::Duration::from_mins(15)),
                     Arc::new(FixedClock(now)),
@@ -1694,12 +1724,10 @@ mod tests {
 
         #[test]
         fn non_expiring_session_tokens_remain_usable() {
-            let key = openshell_crypto::pki::generate_keypair_for(&PKCS_ED25519)
-                .expect("generate Ed25519 key");
-            let public_key_pem = key.public_key_pem().into_bytes();
-            let issuer = SessionJwtIssuer::from_ed25519_pem(
-                key.serialize_pem().unwrap().as_bytes(),
-                "current",
+            let key = test_key();
+            let issuer = SessionJwtIssuer::from_pkcs8_pem(
+                key.pem.as_bytes(),
+                &key.key_id,
                 "test",
                 None,
                 Arc::new(FixedClock(1_900_000_000)),
@@ -1708,10 +1736,7 @@ mod tests {
             let verifier = SessionJwtVerifier::new(
                 "test",
                 SessionTokenProfile::Sandbox,
-                [SessionVerificationKey {
-                    key_id: "current".to_string(),
-                    public_key_pem,
-                }],
+                [key.verification_key()],
                 Arc::new(FixedClock(2_000_000_000)),
             )
             .expect("verifier");
@@ -1737,33 +1762,28 @@ mod tests {
             assert_eq!(supervisor.expires_at, 1_900_000_000 + 900);
             let supervisor_verifier = SupervisorJwtVerifier::new(
                 "test",
-                [SessionVerificationKey {
-                    key_id: "current".to_string(),
-                    public_key_pem: key.public_key_pem().into_bytes(),
-                }],
+                [key.verification_key()],
                 Arc::new(FixedClock(1_900_000_100)),
             )
             .unwrap();
             supervisor_verifier
                 .verify(supervisor.token.expose_secret())
                 .expect("expiring supervisor token");
-            let mut header = Header::new(Algorithm::EdDSA);
-            header.kid = Some("current".to_string());
-            header.typ = Some(SUPERVISOR_JWT_TYPE.to_string());
-            let forever = encode(
-                &header,
-                &NonExpiringSupervisor {
-                    iss: "openshell-gateway:test",
-                    sub: "openshell-supervisor:test",
-                    aud: "openshell-gateway:test",
-                    iat: 1_900_000_000,
-                    exp: 0,
-                    jti: uuid::Uuid::new_v4().to_string(),
-                    component: SessionComponent::OpenShellSupervisor,
-                },
-                &EncodingKey::from_ed_pem(key.serialize_pem().unwrap().as_bytes()).unwrap(),
-            )
-            .unwrap();
+            let forever = key
+                .signing
+                .sign(
+                    Some(SUPERVISOR_JWT_TYPE),
+                    &NonExpiringSupervisor {
+                        iss: "openshell-gateway:test",
+                        sub: "openshell-supervisor:test",
+                        aud: "openshell-gateway:test",
+                        iat: 1_900_000_000,
+                        exp: 0,
+                        jti: uuid::Uuid::new_v4().to_string(),
+                        component: SessionComponent::OpenShellSupervisor,
+                    },
+                )
+                .unwrap();
             assert_eq!(
                 supervisor_verifier.verify(&forever),
                 Err(SessionJwtError::InvalidLifetime)
@@ -1874,10 +1894,10 @@ mod tests {
                 );
             }
 
-            let key = openshell_crypto::pki::generate_keypair_for(&PKCS_ED25519).unwrap();
-            let issuer = SessionJwtIssuer::from_ed25519_pem(
-                key.serialize_pem().unwrap().as_bytes(),
-                "current",
+            let key = test_key();
+            let issuer = SessionJwtIssuer::from_pkcs8_pem(
+                key.pem.as_bytes(),
+                &key.key_id,
                 "test",
                 None,
                 Arc::new(FixedClock(1_900_000_000)),
@@ -1887,10 +1907,7 @@ mod tests {
                 SessionJwtVerifier::new(
                     "test",
                     SessionTokenProfile::Sandbox,
-                    [SessionVerificationKey {
-                        key_id: "current".to_string(),
-                        public_key_pem: key.public_key_pem().into_bytes(),
-                    }],
+                    [key.verification_key()],
                     Arc::new(FixedClock(now)),
                 )
                 .unwrap()
@@ -2091,16 +2108,12 @@ mod tests {
 
         #[test]
         fn audience_arrays_are_rejected() {
-            let key = openshell_crypto::pki::generate_keypair_for(&PKCS_ED25519)
-                .expect("generate Ed25519 key");
+            let key = test_key();
             let clock: Arc<dyn JwtClock> = Arc::new(FixedClock(1_900_000_000));
             let verifier = SessionJwtVerifier::new(
                 "test",
                 SessionTokenProfile::Gateway,
-                [SessionVerificationKey {
-                    key_id: "current".to_string(),
-                    public_key_pem: key.public_key_pem().into_bytes(),
-                }],
+                [key.verification_key()],
                 clock,
             )
             .expect("verifier");
@@ -2116,17 +2129,107 @@ mod tests {
                 auth_epoch: CredentialEpoch::new(1).expect("auth epoch"),
                 component: SessionComponent::OpenShellSupervisor,
             };
-            let mut header = Header::new(Algorithm::EdDSA);
-            header.kid = Some("current".to_string());
-            header.typ = Some(GATEWAY_SESSION_JWT_TYPE.to_string());
-            let token = encode(
-                &header,
-                &claims,
-                &EncodingKey::from_ed_pem(key.serialize_pem().unwrap().as_bytes())
-                    .expect("encoding key"),
-            )
-            .expect("token");
+            let token = key
+                .signing
+                .sign(Some(GATEWAY_SESSION_JWT_TYPE), &claims)
+                .expect("token");
             assert_eq!(verifier.verify(&token), Err(SessionJwtError::InvalidToken));
+        }
+
+        fn issuer_key_id(minted: &MintedSessionToken) -> String {
+            jws::decode_header(minted.token.expose_secret())
+                .unwrap()
+                .kid
+                .unwrap()
+        }
+
+        fn with_header(token: &str, header: &serde_json::Value) -> String {
+            use base64::Engine as _;
+            let (_, rest) = token.split_once('.').unwrap();
+            format!(
+                "{}.{rest}",
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(header.to_string())
+            )
+        }
+
+        #[test]
+        fn tokens_are_ml_dsa_87_and_refuse_other_algorithms_and_keys() {
+            let (issuer, gateway, _sandbox, identity, key) = fixture_with_key();
+            let pair = issuer.mint_pair(&identity).unwrap();
+            let token = pair.gateway.token.expose_secret();
+            let header = jws::decode_header(token).unwrap();
+            assert_eq!(header.alg, "ML-DSA-87");
+            assert_eq!(header.kid.as_deref(), Some(key.key_id.as_str()));
+            assert_eq!(header.typ.as_deref(), Some(GATEWAY_SESSION_JWT_TYPE));
+
+            // A classical token naming the gateway key is refused by algorithm,
+            // before any key is used.
+            for alg in ["EdDSA", "ES256", "RS256", "HS256", "none"] {
+                let classical = with_header(
+                    token,
+                    &serde_json::json!({
+                        "alg": alg,
+                        "kid": key.key_id,
+                        "typ": GATEWAY_SESSION_JWT_TYPE,
+                    }),
+                );
+                assert_eq!(
+                    gateway.verify(&classical),
+                    Err(SessionJwtError::WrongAlgorithm),
+                    "{alg}"
+                );
+            }
+
+            // Another key's signature under a header naming the gateway key.
+            let other = test_key();
+            let forged = other
+                .signing
+                .sign(
+                    Some(GATEWAY_SESSION_JWT_TYPE),
+                    &serde_json::json!({"iss": "openshell-gateway:test"}),
+                )
+                .unwrap();
+            let (_, forged_rest) = forged.split_once('.').unwrap();
+            let (header_segment, _) = token.split_once('.').unwrap();
+            assert_eq!(
+                gateway.verify(&format!("{header_segment}.{forged_rest}")),
+                Err(SessionJwtError::InvalidToken)
+            );
+
+            // A tampered payload does not verify.
+            let mut parts: Vec<&str> = token.split('.').collect();
+            let forged_payload = forged.split('.').nth(1).unwrap();
+            parts[1] = forged_payload;
+            assert_eq!(
+                gateway.verify(&parts.join(".")),
+                Err(SessionJwtError::InvalidToken)
+            );
+
+            // The issuer's configured key ID must be the key's thumbprint.
+            assert_eq!(
+                SessionJwtIssuer::from_pkcs8_pem(
+                    key.pem.as_bytes(),
+                    "current",
+                    "test",
+                    None,
+                    Arc::new(FixedClock(1_900_000_000)),
+                )
+                .unwrap_err(),
+                SessionJwtError::InvalidKeyId
+            );
+            // A classical signing key is refused.
+            let p384 = openshell_crypto::pki::generate_keypair().unwrap();
+            assert_eq!(
+                SessionJwtIssuer::from_pkcs8_pem(
+                    p384.serialize_pem().unwrap().as_bytes(),
+                    &key.key_id,
+                    "test",
+                    None,
+                    Arc::new(FixedClock(1_900_000_000)),
+                )
+                .unwrap_err(),
+                SessionJwtError::InvalidSigningKey
+            );
         }
     }
 }

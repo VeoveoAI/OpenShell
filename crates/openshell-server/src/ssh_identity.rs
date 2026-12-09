@@ -13,7 +13,7 @@ use openshell_core::proto::datamodel::v1::CredentialHandle;
 use openshell_core::{ObjectId as _, ObjectWorkspace as _};
 use openshell_credential_issuer::SecretOwner;
 use prost::Message as _;
-use russh::keys::{Algorithm, HashAlg, PrivateKey};
+use russh::keys::{HashAlg, PrivateKey};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use tonic::Status;
@@ -661,7 +661,7 @@ impl SshIdentityStore {
                 "sandbox SSH host key is missing; refusing to replace its identity",
             ));
         }
-        let key = PrivateKey::random(&mut rand_ssh::rng(), Algorithm::Ed25519)
+        let key = openshell_core::ssh_profile::generate_host_key(&mut rand_ssh::rng())
             .map_err(|_| Status::internal("generate sandbox SSH host key failed"))?;
         let private_key = key
             .to_openssh(russh::keys::ssh_key::LineEnding::default())

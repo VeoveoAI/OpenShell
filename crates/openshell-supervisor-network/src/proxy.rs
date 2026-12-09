@@ -2324,6 +2324,59 @@ fn build_connect_allow_ocsf_event(
         .build()
 }
 
+/// The negotiated parameters of one TLS leg, for `unmapped`.
+fn tls_leg_json(leg: Option<&openshell_crypto::tls::Negotiated>) -> serde_json::Value {
+    leg.map_or(serde_json::Value::Null, |leg| {
+        serde_json::json!({
+            "version": leg.version,
+            "key_exchange_group": leg.group,
+            "cipher": leg.cipher,
+        })
+    })
+}
+
+/// Per-connection record of an inspected TLS tunnel once both legs are up.
+///
+/// The standard `tls` object describes the upstream leg, the one that leaves
+/// the host. OCSF 1.8.0 has no key-exchange group attribute, so both legs'
+/// version, group, and cipher are under `unmapped.client_tls` and
+/// `unmapped.upstream_tls`.
+fn build_tls_established_ocsf_event(
+    peer_addr: SocketAddr,
+    host: &str,
+    port: u16,
+    actor: &Process,
+    policy: &str,
+    client: Option<&openshell_crypto::tls::Negotiated>,
+    upstream: Option<&openshell_crypto::tls::Negotiated>,
+) -> openshell_ocsf::OcsfEvent {
+    let mut builder = NetworkActivityBuilder::new(openshell_ocsf::ctx::ctx())
+        .activity(ActivityId::Open)
+        .action(ActionId::Allowed)
+        .disposition(DispositionId::Allowed)
+        .severity(SeverityId::Informational)
+        .status(StatusId::Success)
+        .dst_endpoint(Endpoint::from_domain(host, port))
+        .src_endpoint_addr(peer_addr.ip(), peer_addr.port())
+        .actor_process(actor.clone())
+        .firewall_rule(policy, "tls")
+        .unmapped("client_tls", tls_leg_json(client))
+        .unmapped("upstream_tls", tls_leg_json(upstream))
+        .message(format!(
+            "TLS established {host}:{port} upstream={} client={}",
+            upstream.map_or("unknown", |leg| leg.group.as_deref().unwrap_or("unknown")),
+            client.map_or("unknown", |leg| leg.group.as_deref().unwrap_or("unknown")),
+        ));
+    if let Some(upstream) = upstream {
+        let mut tls = openshell_ocsf::Tls::new(upstream.version.clone()).with_sni(host);
+        if let Some(cipher) = &upstream.cipher {
+            tls = tls.with_cipher(cipher.clone());
+        }
+        builder = builder.tls(tls);
+    }
+    builder.build()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_forward_allow_ocsf_event(
     peer_addr: SocketAddr,
@@ -3593,6 +3646,16 @@ async fn handle_mediated_connection(
                     return Err(error);
                 }
             };
+            let (client_leg, upstream_leg) = negotiated.legs();
+            egress_emit!(build_tls_established_ocsf_event(
+                workload_addr,
+                &host_lc,
+                port,
+                &actor,
+                policy_str,
+                client_leg.as_ref(),
+                upstream_leg.as_ref(),
+            ));
             let http2 = negotiated.http2;
             let mut tls_client = negotiated.client;
             let mut tls_upstream = negotiated.upstream;
@@ -13423,6 +13486,69 @@ network_policies:
             assert_eq!(json["dst_endpoint"]["port"], 3128);
             assert!(json["message"].as_str().unwrap().contains("accept failed"));
         }
+    }
+
+    #[test]
+    fn tls_established_event_reports_both_legs() {
+        let peer: SocketAddr = "127.0.0.1:54321".parse().unwrap();
+        let leg = |group: &str| openshell_crypto::tls::Negotiated {
+            version: "1.3".to_string(),
+            group: Some(group.to_string()),
+            cipher: Some("TLS_AES_256_GCM_SHA384".to_string()),
+        };
+        let event = build_tls_established_ocsf_event(
+            peer,
+            "api.example.com",
+            443,
+            &Process::from_bypass("/usr/bin/curl", "42", "/usr/bin/sh"),
+            "api",
+            Some(&leg("MLKEM1024")),
+            Some(&leg("X25519MLKEM768")),
+        );
+        let json = event.to_json().unwrap();
+        openshell_ocsf_validate::validate_event(&json).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(json["class_uid"], 4001);
+        assert_eq!(json["activity_name"], "Open");
+        assert_eq!(json["firewall_rule"]["type"], "tls");
+        assert_eq!(
+            json["tls"],
+            serde_json::json!({
+                "version": "1.3",
+                "cipher": "TLS_AES_256_GCM_SHA384",
+                "sni": "api.example.com",
+            })
+        );
+        assert_eq!(
+            json["unmapped"]["client_tls"],
+            serde_json::json!({
+                "version": "1.3",
+                "key_exchange_group": "MLKEM1024",
+                "cipher": "TLS_AES_256_GCM_SHA384",
+            })
+        );
+        assert_eq!(
+            json["unmapped"]["upstream_tls"]["key_exchange_group"],
+            "X25519MLKEM768"
+        );
+        assert_eq!(
+            json["message"],
+            "TLS established api.example.com:443 upstream=X25519MLKEM768 client=MLKEM1024"
+        );
+
+        let json = build_tls_established_ocsf_event(
+            peer,
+            "api.example.com",
+            443,
+            &Process::from_bypass("/usr/bin/curl", "42", "/usr/bin/sh"),
+            "api",
+            None,
+            None,
+        )
+        .to_json()
+        .unwrap();
+        openshell_ocsf_validate::validate_event(&json).unwrap_or_else(|e| panic!("{e}"));
+        assert!(json.get("tls").is_none());
+        assert!(json["unmapped"]["upstream_tls"].is_null());
     }
 
     #[test]

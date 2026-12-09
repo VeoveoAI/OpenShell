@@ -23,7 +23,7 @@ use openshell_core::VERSION;
 use openshell_ocsf::{
     ActionId, ActivityId, DispositionId, SeverityId, SshActivityBuilder, StatusId, ocsf_emit,
 };
-use russh::keys::{Algorithm, PrivateKey};
+use russh::keys::PrivateKey;
 use russh::server::{Auth, ChannelOpenHandle, Handle, Session};
 use russh::{ChannelId, ChannelOpenFailure, Sig};
 use std::borrow::Cow;
@@ -93,9 +93,9 @@ pub fn parse_host_key(key: Option<&openshell_core::jwt::SecretSshHostKey>) -> Re
     })?;
     let key = PrivateKey::from_openssh(key.expose_secret())
         .map_err(|_| miette::miette!("invalid sandbox SSH host key"))?;
-    if key.algorithm() != Algorithm::Ed25519 || key.is_encrypted() {
+    if !openshell_core::ssh_profile::is_profile_host_key(&key) {
         return Err(miette::miette!(
-            "sandbox SSH host key must be an unencrypted Ed25519 key"
+            "sandbox SSH host key must be an unencrypted ECDSA P-384 key; recreate the sandbox to issue one"
         ));
     }
     Ok(key)
@@ -113,6 +113,8 @@ fn ssh_server_init(
         // Peer replies keep idle attachments alive without relying on shell I/O.
         keepalive_interval: Some(SSH_KEEPALIVE_INTERVAL),
         keepalive_max: 3,
+        // Clients outside the sandbox SSH profile fail key exchange.
+        preferred: openshell_core::ssh_profile::preferred(),
         ..Default::default()
     };
     config.keys.push(host_key);
@@ -1627,6 +1629,7 @@ fn direct_tcpip_target(
 )]
 mod tests {
     use super::*;
+    use russh::keys::Algorithm;
 
     #[test]
     fn ssh_events_name_their_own_server_socket_and_conform_to_ocsf() {
@@ -1673,7 +1676,8 @@ mod tests {
         let secret = openshell_core::jwt::SecretSshHostKey::new("secret-invalid-key".to_string());
         let error = parse_host_key(Some(&secret)).unwrap_err().to_string();
         assert!(!error.contains(secret.expose_secret()));
-        let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let key =
+            PrivateKey::random(&mut rand::rng(), openshell_core::ssh_profile::HOST_KEY).unwrap();
         let secret = openshell_core::jwt::SecretSshHostKey::new(
             key.to_openssh(russh::keys::ssh_key::LineEnding::default())
                 .unwrap()
@@ -1681,12 +1685,127 @@ mod tests {
         );
         let decoded = parse_host_key(Some(&secret)).unwrap();
         assert_eq!(key.public_key(), decoded.public_key());
+
+        // Keys outside the profile are refused, not replaced.
+        for algorithm in [
+            Algorithm::Ed25519,
+            Algorithm::Ecdsa {
+                curve: russh::keys::EcdsaCurve::NistP256,
+            },
+        ] {
+            let key = PrivateKey::random(&mut rand::rng(), algorithm).unwrap();
+            let secret = openshell_core::jwt::SecretSshHostKey::new(
+                key.to_openssh(russh::keys::ssh_key::LineEnding::default())
+                    .unwrap()
+                    .to_string(),
+            );
+            let error = parse_host_key(Some(&secret)).unwrap_err().to_string();
+            assert!(error.contains("ECDSA P-384"), "{error}");
+        }
+    }
+
+    /// The sandbox SSH server negotiates only the profile: a client offering
+    /// only classical key exchanges, or only other ciphers, is refused.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn server_refuses_clients_outside_the_ssh_profile() {
+        use std::borrow::Cow;
+
+        let key =
+            PrivateKey::random(&mut rand::rng(), openshell_core::ssh_profile::HOST_KEY).unwrap();
+        let fingerprint = key
+            .public_key()
+            .fingerprint(russh::keys::HashAlg::Sha256)
+            .to_string();
+        let temp = tempfile::tempdir().unwrap();
+        let socket = temp.path().join("ssh.sock");
+        let (listener, config, _) = ssh_server_init(&socket, &None, false, key).unwrap();
+        let server_endpoint = Arc::new(ssh_server_endpoint(&socket));
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let config = config.clone();
+                let server_endpoint = server_endpoint.clone();
+                tokio::spawn(async move {
+                    let handler = SshHandler::new(
+                        rpc_test::loopback(Arc::new(TestLoopbackConnector)),
+                        rpc_test::exec(Arc::new(RejectingExec)),
+                        None,
+                        server_endpoint,
+                    );
+                    if let Ok(session) = russh::server::run_stream(config, stream, handler).await {
+                        let _ = session.await;
+                    }
+                });
+            }
+        });
+        let connect = |preferred: russh::Preferred| {
+            let socket = socket.clone();
+            let fingerprint = fingerprint.clone();
+            async move {
+                let stream = tokio::net::UnixStream::connect(&socket).await.unwrap();
+                let config = russh::client::Config {
+                    preferred,
+                    ..Default::default()
+                };
+                let mut client = russh::client::connect_stream(
+                    Arc::new(config),
+                    stream,
+                    PinnedServerKey(fingerprint),
+                )
+                .await?;
+                client.authenticate_none("sandbox").await?;
+                client
+                    .disconnect(russh::Disconnect::ByApplication, "done", "")
+                    .await
+            }
+        };
+
+        connect(openshell_core::ssh_profile::preferred())
+            .await
+            .expect("a profile client connects");
+        let classical = |kex: russh::kex::Name| russh::Preferred {
+            kex: Cow::Owned(vec![
+                kex,
+                russh::kex::EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT,
+            ]),
+            ..russh::Preferred::default()
+        };
+        for kex in [
+            russh::kex::CURVE25519,
+            russh::kex::CURVE25519_PRE_RFC_8731,
+            russh::kex::DH_G14_SHA256,
+            russh::kex::DH_G16_SHA512,
+            russh::kex::DH_GEX_SHA256,
+            russh::kex::ECDH_SHA2_NISTP384,
+        ] {
+            assert!(
+                connect(classical(kex)).await.is_err(),
+                "{} must be refused",
+                kex.as_ref()
+            );
+        }
+        let chacha = russh::Preferred {
+            cipher: Cow::Owned(vec![russh::cipher::CHACHA20_POLY1305]),
+            ..openshell_core::ssh_profile::preferred()
+        };
+        assert!(connect(chacha).await.is_err(), "ChaCha20 must be refused");
+        let ed25519_host_key = russh::Preferred {
+            key: Cow::Owned(vec![Algorithm::Ed25519]),
+            ..openshell_core::ssh_profile::preferred()
+        };
+        assert!(
+            connect(ed25519_host_key).await.is_err(),
+            "an Ed25519 host key must be refused"
+        );
+        server.abort();
+        let _ = server.await;
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn pinned_identity_matches_direct_and_relayed_ssh_after_listener_restart() {
-        let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let key =
+            PrivateKey::random(&mut rand::rng(), openshell_core::ssh_profile::HOST_KEY).unwrap();
         let fingerprint = key
             .public_key()
             .fingerprint(russh::keys::HashAlg::Sha256)
@@ -1832,7 +1951,7 @@ mod tests {
     ) -> russh::client::Handle<AcceptAnyServerKey> {
         let host_key = {
             let mut rng = rand::rng();
-            PrivateKey::random(&mut rng, Algorithm::Ed25519).expect("host key")
+            PrivateKey::random(&mut rng, openshell_core::ssh_profile::HOST_KEY).expect("host key")
         };
         let mut server_config = russh::server::Config {
             auth_rejection_time: Duration::from_millis(1),
@@ -2436,7 +2555,7 @@ mod tests {
             &socket,
             &None,
             false,
-            PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap(),
+            PrivateKey::random(&mut rand::rng(), openshell_core::ssh_profile::HOST_KEY).unwrap(),
         )
         .unwrap();
         drop(listener);
@@ -2458,7 +2577,7 @@ mod tests {
             &socket,
             &None,
             true,
-            PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap(),
+            PrivateKey::random(&mut rand::rng(), openshell_core::ssh_profile::HOST_KEY).unwrap(),
         )
         .unwrap();
         drop(listener);
@@ -2475,7 +2594,7 @@ mod tests {
             &socket,
             &None,
             true,
-            PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap(),
+            PrivateKey::random(&mut rand::rng(), openshell_core::ssh_profile::HOST_KEY).unwrap(),
         )
         .unwrap();
 

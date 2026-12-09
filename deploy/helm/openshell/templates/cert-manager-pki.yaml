@@ -22,9 +22,11 @@ spec:
   isCA: true
   commonName: openshell-ca
   secretName: {{ .Values.certManager.caSecretName | quote }}
+  duration: {{ .Values.certManager.caDuration | quote }}
+  renewBefore: {{ .Values.certManager.caRenewBefore | quote }}
   privateKey:
     algorithm: ECDSA
-    size: 256
+    size: 384
   issuerRef:
     name: {{ include "openshell.issuerSelfSigned" . }}
     kind: Issuer
@@ -86,7 +88,7 @@ spec:
   {{- end }}
   privateKey:
     algorithm: ECDSA
-    size: 256
+    size: 384
   usages:
     - server auth
     - digital signature
@@ -120,7 +122,7 @@ spec:
     {{- end }}
   privateKey:
     algorithm: ECDSA
-    size: 256
+    size: 384
   usages:
     - server auth
     - digital signature
@@ -145,7 +147,7 @@ spec:
   commonName: openshell-client
   privateKey:
     algorithm: ECDSA
-    size: 256
+    size: 384
   usages:
     - client auth
     - digital signature

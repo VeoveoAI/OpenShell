@@ -381,6 +381,9 @@ pub async fn run_cli() -> Result<()> {
 
 /// Run the gateway CLI with the compute drivers linked by the binary.
 pub async fn run_cli_with_compute_drivers(compute_drivers: ComputeDriverRegistry) -> Result<()> {
+    // Dependency-owned TLS (kube, reqwest, sqlx) builds on the process
+    // default provider; make it the profile before any client exists.
+    openshell_crypto::tls::ensure_default_provider();
     let matches = command().get_matches();
     let cli = Cli::from_arg_matches(&matches).expect("clap validated args");
 

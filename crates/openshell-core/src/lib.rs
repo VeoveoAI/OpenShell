@@ -70,6 +70,7 @@ pub mod settings;
 pub mod shell;
 pub mod ssh_handoff;
 pub mod ssh_host_key;
+pub mod ssh_profile;
 pub mod telemetry;
 pub mod time;
 pub mod token_endpoint;

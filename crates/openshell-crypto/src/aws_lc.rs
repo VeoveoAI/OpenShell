@@ -37,6 +37,7 @@ impl CryptoBackend for AwsLc {
                 "ECDSA-P521-SHA512",
                 "Ed25519",
                 "RSA",
+                "ML-DSA-87",
             ],
         }
     }
@@ -93,9 +94,25 @@ fn key_handle(key: &[u8; 32]) -> Result<aead::LessSafeKey, CryptoError> {
         .map_err(|_| CryptoError::Operation)
 }
 
+/// The TLS profile (Veoveo's cryptography profile, CNSA 2.0): AWS-LC with the
+/// one TLS 1.3 suite and ML-KEM-1024, then the RFC 10024 hybrid and P-384 for a
+/// peer without it. With no TLS 1.2 suite, no configuration negotiates TLS 1.2.
+pub fn tls_profile() -> rustls::crypto::CryptoProvider {
+    use rustls::crypto::aws_lc_rs;
+    rustls::crypto::CryptoProvider {
+        cipher_suites: vec![aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384],
+        kx_groups: vec![
+            aws_lc_rs::kx_group::MLKEM1024,
+            aws_lc_rs::kx_group::X25519MLKEM768,
+            aws_lc_rs::kx_group::SECP384R1,
+        ],
+        ..aws_lc_rs::default_provider()
+    }
+}
+
 impl ProtocolBackend for AwsLc {
     fn tls_provider(&self) -> rustls::crypto::CryptoProvider {
-        rustls::crypto::aws_lc_rs::default_provider()
+        tls_profile()
     }
     fn generate_keypair(
         &self,
@@ -111,6 +128,85 @@ impl ProtocolBackend for AwsLc {
     }
     fn jwt_provider(&self) -> &'static jsonwebtoken::crypto::CryptoProvider {
         &jsonwebtoken::crypto::aws_lc::DEFAULT_PROVIDER
+    }
+    fn generate_jws_key(
+        &self,
+    ) -> Result<(crate::jws::SigningKey, zeroize::Zeroizing<Vec<u8>>), crate::jws::JwsError> {
+        let (key, pkcs8) = veoveo_jose::SigningKey::generate().map_err(jose_error)?;
+        Ok((
+            crate::jws::SigningKey::new(Box::new(MlDsaSigner(key))),
+            pkcs8,
+        ))
+    }
+    fn import_jws_key(
+        &self,
+        pkcs8_der: &[u8],
+    ) -> Result<crate::jws::SigningKey, crate::jws::JwsError> {
+        veoveo_jose::SigningKey::from_pkcs8(pkcs8_der)
+            .map(|key| crate::jws::SigningKey::new(Box::new(MlDsaSigner(key))))
+            .map_err(jose_error)
+    }
+    fn jws_verifying_key(
+        &self,
+        public_key: &[u8],
+    ) -> Result<crate::jws::VerifyingKey, crate::jws::JwsError> {
+        let key = veoveo_jose::VerifyingKey::new(public_key).map_err(jose_error)?;
+        Ok(crate::jws::VerifyingKey::new(Box::new(MlDsaVerifier {
+            key,
+            public_key: public_key.to_vec(),
+        })))
+    }
+}
+
+/// ML-DSA-87 through veoveo-jose, which signs and verifies with aws-lc-rs.
+struct MlDsaSigner(veoveo_jose::SigningKey);
+impl crate::jws::Signer for MlDsaSigner {
+    fn public_key(&self) -> &[u8] {
+        self.0.public_key()
+    }
+    fn key_id(&self) -> &str {
+        self.0.key_id()
+    }
+    fn sign(
+        &self,
+        typ: Option<&str>,
+        claims: &serde_json::Value,
+    ) -> Result<String, crate::jws::JwsError> {
+        self.0.sign(typ, claims).map_err(jose_error)
+    }
+}
+
+struct MlDsaVerifier {
+    key: veoveo_jose::VerifyingKey,
+    public_key: Vec<u8>,
+}
+impl crate::jws::Verifier for MlDsaVerifier {
+    fn public_key(&self) -> &[u8] {
+        &self.public_key
+    }
+    fn key_id(&self) -> &str {
+        self.key.key_id()
+    }
+    fn verify(&self, token: &str) -> Result<Vec<u8>, crate::jws::JwsError> {
+        veoveo_jose::Jws::parse(token)
+            .and_then(|jws| jws.verify(&self.key))
+            .map_err(jose_error)
+    }
+}
+
+fn jose_error(error: veoveo_jose::JoseError) -> crate::jws::JwsError {
+    use crate::jws::JwsError;
+    use veoveo_jose::JoseError;
+    match error {
+        JoseError::InvalidKey => JwsError::InvalidKey,
+        JoseError::Malformed => JwsError::Malformed,
+        JoseError::UnsupportedHeader => JwsError::UnsupportedHeader,
+        JoseError::KeyMismatch => JwsError::KeyMismatch,
+        JoseError::Signature => JwsError::Signature,
+        JoseError::Signing => JwsError::Signing,
+        JoseError::Claims | JoseError::Claim(_) | JoseError::Expired | JoseError::NotYetValid => {
+            JwsError::Claims
+        }
     }
 }
 

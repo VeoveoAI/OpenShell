@@ -15,6 +15,7 @@ publish = false
 anyhow = "1"
 async-stream = "0.3"
 openshell-core = { path = "../../crates/openshell-core", default-features = false, features = ["jwt"] }
+openshell-crypto = { path = "../../crates/openshell-crypto" }
 openshell-isolation-interface = { path = "../../crates/openshell-isolation-interface" }
 openshell-sandbox-backend = { path = "../../crates/openshell-sandbox-backend" }
 rustix = { version = "1", features = ["process"] }

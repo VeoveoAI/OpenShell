@@ -117,7 +117,7 @@ impl Connection {
             &socket,
             &None,
             false,
-            PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap(),
+            PrivateKey::random(&mut rand::rng(), openshell_core::ssh_profile::HOST_KEY).unwrap(),
         )
         .unwrap();
         // Preserve whether production enables probes. Only shorten the interval.
@@ -421,7 +421,7 @@ async fn production_config_probes_before_the_receive_deadline() {
         &dir.path().join("ssh.sock"),
         &None,
         false,
-        PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap(),
+        PrivateKey::random(&mut rand::rng(), openshell_core::ssh_profile::HOST_KEY).unwrap(),
     )
     .unwrap();
     assert_eq!(config.keepalive_interval, Some(Duration::from_secs(15)));

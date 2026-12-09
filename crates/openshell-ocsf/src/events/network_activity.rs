@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::enums::{ActionId, DispositionId};
 use crate::events::base_event::BaseEventData;
-use crate::objects::{Actor, ConnectionInfo, Endpoint, FirewallRule};
+use crate::objects::{Actor, ConnectionInfo, Endpoint, FirewallRule, Tls};
 
 /// OCSF Network Activity Event [4001].
 ///
@@ -41,6 +41,10 @@ pub struct NetworkActivityEvent {
     /// Connection info (protocol name).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub connection_info: Option<ConnectionInfo>,
+
+    /// Negotiated TLS of the connection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<Tls>,
 
     /// Action (Security Control profile).
     #[serde(rename = "action_id", default, skip_serializing_if = "Option::is_none")]
@@ -78,6 +82,7 @@ impl Serialize for NetworkActivityEvent {
         insert_optional!(obj, "actor", self.actor);
         insert_optional!(obj, "firewall_rule", self.firewall_rule);
         insert_optional!(obj, "connection_info", self.connection_info);
+        insert_optional!(obj, "tls", self.tls);
         insert_enum_pair!(obj, "action", self.action);
         insert_enum_pair!(obj, "disposition", self.disposition);
         insert_optional!(obj, "observation_point_id", self.observation_point_id);
@@ -123,6 +128,7 @@ mod tests {
             actor: None,
             firewall_rule: Some(FirewallRule::new("default-egress", "mechanistic")),
             connection_info: None,
+            tls: None,
             action: Some(ActionId::Allowed),
             disposition: Some(DispositionId::Allowed),
             observation_point_id: Some(2),

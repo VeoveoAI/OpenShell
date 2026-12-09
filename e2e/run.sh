@@ -398,7 +398,10 @@ if [ "${mode}" = host ]; then
 	host_runtime_dir="${run_dir}/host-runtime"
 	jwt_source_dir="${host_runtime_dir}/.cache/openshell-e2e/gateway-jwt"
 fi
-e2e_generate_gateway_jwt "${jwt_source_dir}"
+# A VM guest generates its own JWT material with its gateway binary.
+if [ "${mode}" = host ]; then
+	e2e_generate_gateway_jwt "${host_gateway_bin}" "${jwt_source_dir}"
+fi
 
 host_port="$(e2e_pick_port)"
 guest_port=
@@ -461,9 +464,6 @@ else
 	guest_sandbox_runtime_archive_path=/home/openshell/.cache/openshell-e2e/sandbox-runtime.tar
 	guest_supervisor_archive_path=/home/openshell/.cache/openshell-e2e/supervisor.tar
 	config_payload="$(base64 <"${gateway_config}" | tr -d '\r\n')"
-	jwt_signing_payload="$(base64 <"${jwt_source_dir}/signing.pem" | tr -d '\r\n')"
-	jwt_public_payload="$(base64 <"${jwt_source_dir}/public.pem" | tr -d '\r\n')"
-	jwt_kid_payload="$(base64 <"${jwt_source_dir}/kid" | tr -d '\r\n')"
 	cat >"${guest_launcher}" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
@@ -484,9 +484,10 @@ sudo chown -R "\$(id -u):\$(id -g)" /home/openshell/.cache
 chmod 0700 "\${state_root}"
 mkdir -p "\${state_root}/xdg/cache" "\${state_root}/xdg/config" "\${state_root}/xdg/data" "\${state_root}/xdg/state" "\${jwt_root}"
 printf '%s' '${config_payload}' | base64 --decode >"\${config_path}"
-printf '%s' '${jwt_signing_payload}' | base64 --decode >"\${jwt_root}/signing.pem"
-printf '%s' '${jwt_public_payload}' | base64 --decode >"\${jwt_root}/public.pem"
-printf '%s' '${jwt_kid_payload}' | base64 --decode >"\${jwt_root}/kid"
+# The gateway's certgen writes ML-DSA-87 JWT material named by its thumbprint.
+/usr/local/bin/openshell-gateway generate-certs --output-dir "\${state_root}/gateway-pki" >/dev/null
+cp "\${state_root}/gateway-pki/jwt/signing.pem" "\${state_root}/gateway-pki/jwt/public.pem" \
+	"\${state_root}/gateway-pki/jwt/kid" "\${jwt_root}/"
 chmod 0600 "\${config_path}"
 chmod 0600 "\${jwt_root}/signing.pem" "\${jwt_root}/public.pem" "\${jwt_root}/kid"
 export XDG_CONFIG_HOME=\${state_root}/xdg/config

@@ -2852,6 +2852,9 @@ fn run_main() -> Result<()> {
 #[allow(clippy::large_stack_frames)] // CLI dispatch holds many futures; run on an expanded Windows stack.
 async fn run_async() -> Result<()> {
     CompleteEnv::with_factory(Cli::command).complete();
+    // Dependency-owned TLS (tonic, reqwest) builds on the process default
+    // provider; make it the profile before any client exists.
+    openshell_crypto::tls::ensure_default_provider();
 
     let (cli, explicit_gateway, explicit_endpoint) = {
         let mut args = Cli::command().get_matches();

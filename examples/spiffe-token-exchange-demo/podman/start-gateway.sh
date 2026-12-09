@@ -107,9 +107,14 @@ write_gateway_config() {
 
     mkdir -p "$jwt_dir"
     if [[ ! -s "${jwt_dir}/signing.pem" ]]; then
-        openssl genpkey -algorithm ed25519 -out "${jwt_dir}/signing.pem" >/dev/null 2>&1
-        openssl pkey -in "${jwt_dir}/signing.pem" -pubout -out "${jwt_dir}/public.pem" >/dev/null 2>&1
-        openssl rand -hex 8 >"${jwt_dir}/kid"
+        # The gateway image's certgen writes the ML-DSA-87 signing key, its public
+        # key, and its RFC 7638 thumbprint as the key ID.
+        podman run --rm --user 0 --security-opt label=disable \
+            -v "${GATEWAY_STATE_DIR}:${GATEWAY_STATE_DIR}:z" \
+            --entrypoint /usr/local/bin/openshell-gateway \
+            "$GATEWAY_IMAGE" generate-certs --output-dir "${GATEWAY_STATE_DIR}/pki" >/dev/null
+        cp "${GATEWAY_STATE_DIR}/pki/jwt/signing.pem" "${GATEWAY_STATE_DIR}/pki/jwt/public.pem" \
+            "${GATEWAY_STATE_DIR}/pki/jwt/kid" "${jwt_dir}/"
     fi
     if [[ -n "$SANDBOX_IMAGE" ]]; then
         sandbox_image_line="default_image = \"$(toml_string_escape "$SANDBOX_IMAGE")\""

@@ -120,7 +120,7 @@ fi
 
 SMOKE_TMP_DIR="$(mktemp -d)"
 LOG_DIR="$SMOKE_TMP_DIR/logs"
-JWT_DIR="$SMOKE_TMP_DIR/jwt"
+JWT_DIR="$SMOKE_TMP_DIR/pki/jwt"
 GATEWAY_CONFIG="$SMOKE_TMP_DIR/gateway.toml"
 SETUP_LOG="$LOG_DIR/setup.log"
 GATEWAY_LOG="$LOG_DIR/gateway.log"
@@ -246,16 +246,10 @@ if [[ "$PRINT_CONFIG" -eq 1 ]]; then
   exit 0
 fi
 
+# The gateway's certgen writes an ML-DSA-87 signing key, its public key, and
+# its RFC 7638 thumbprint as the key ID under <dir>/jwt.
 generate_gateway_jwt_bundle() {
-  if ! command -v openssl >/dev/null 2>&1; then
-    echo "openssl is required to generate local smoke-test gateway JWT keys" >&2
-    exit 1
-  fi
-
-  mkdir -p "$JWT_DIR"
-  openssl genpkey -algorithm ed25519 -out "$JWT_DIR/signing.pem" >/dev/null 2>&1
-  openssl pkey -in "$JWT_DIR/signing.pem" -pubout -out "$JWT_DIR/public.pem" >/dev/null 2>&1
-  printf '%s\n' "$RUN_ID" >"$JWT_DIR/kid"
+  "$GATEWAY_BIN" generate-certs --output-dir "$(dirname "$JWT_DIR")" >/dev/null
 }
 
 dump_logs() {
@@ -538,7 +532,6 @@ cd "$ROOT"
 require_command cargo
 require_command curl
 require_command jq
-require_command openssl
 require_command uv
 require_command mise
 ROOT_TARGET_DIR="$(cargo_target_dir "$ROOT/Cargo.toml")"

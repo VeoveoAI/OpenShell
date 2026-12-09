@@ -96,6 +96,7 @@ futures = { workspace = true }
 openshell-server = { path = "../openshell-server", features = ["test-support"] }
 rcgen = { workspace = true }
 reqwest = { workspace = true }
+rand-ssh = { package = "rand", version = "0.10" }
 russh = "0.65.0"
 serde_json = { workspace = true }
 temp-env = "0.3"

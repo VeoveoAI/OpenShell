@@ -25,7 +25,7 @@ impl Drop for Key {
 }
 impl pki::SigningKey for Key {
     fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
-        &rcgen::PKCS_ED25519
+        &rcgen::PKCS_ECDSA_P384_SHA384
     }
     fn public_key_raw(&self) -> &[u8] {
         &[7; 32]
@@ -107,11 +107,34 @@ impl ProtocolBackend for Backend {
     fn jwt_provider(&self) -> &'static jsonwebtoken::crypto::CryptoProvider {
         panic!("JWT is not used by this contract probe")
     }
+    fn generate_jws_key(
+        &self,
+    ) -> Result<
+        (
+            openshell_crypto::jws::SigningKey,
+            zeroize::Zeroizing<Vec<u8>>,
+        ),
+        openshell_crypto::jws::JwsError,
+    > {
+        panic!("JWS is not used by this contract probe")
+    }
+    fn import_jws_key(
+        &self,
+        _: &[u8],
+    ) -> Result<openshell_crypto::jws::SigningKey, openshell_crypto::jws::JwsError> {
+        panic!("JWS is not used by this contract probe")
+    }
+    fn jws_verifying_key(
+        &self,
+        _: &[u8],
+    ) -> Result<openshell_crypto::jws::VerifyingKey, openshell_crypto::jws::JwsError> {
+        panic!("JWS is not used by this contract probe")
+    }
     fn generate_keypair(
         &self,
         algorithm: &'static rcgen::SignatureAlgorithm,
     ) -> Result<pki::KeyPair, rcgen::Error> {
-        if algorithm != &rcgen::PKCS_ED25519 {
+        if algorithm != &rcgen::PKCS_ECDSA_P384_SHA384 {
             return Err(rcgen::Error::UnsupportedSignatureAlgorithm);
         }
         pki::KeyPair::new(Box::new(Key {
@@ -124,7 +147,7 @@ impl ProtocolBackend for Backend {
             return Err(rcgen::Error::RemoteKeyError);
         }
         IMPORTS.fetch_add(1, Ordering::SeqCst);
-        self.generate_keypair(&rcgen::PKCS_ED25519)
+        self.generate_keypair(&rcgen::PKCS_ECDSA_P384_SHA384)
     }
     fn import_keypair_pem(&self, value: &str) -> Result<pki::KeyPair, rcgen::Error> {
         let parsed = pem::parse(value).map_err(|_| rcgen::Error::RemoteKeyError)?;
@@ -144,7 +167,7 @@ fn independent_backend_controls_envelopes_and_the_entire_key_lifecycle() {
         aead::open(&[1; 32], b"wrong", &sealed.nonce, &sealed.ciphertext),
         Err(CryptoError::Authentication)
     );
-    let key = pki::generate_jwt_keypair().unwrap();
+    let key = pki::generate_keypair().unwrap();
     let der = key.serialize_der().unwrap();
     let pem = key.serialize_pem().unwrap();
     let imported = pki::KeyPair::from_pem(&pem).unwrap();
@@ -173,8 +196,7 @@ fn independent_backend_controls_envelopes_and_the_entire_key_lifecycle() {
             params.key_identifier_method = rcgen::KeyIdMethod::PreSpecified(vec![42; 20]);
         }
         let ca = pki::self_signed(params, &key).unwrap();
-        let imported =
-            pki::issuer_from_der(ca.der(), pki::generate_jwt_keypair().unwrap()).unwrap();
+        let imported = pki::issuer_from_der(ca.der(), pki::generate_keypair().unwrap()).unwrap();
         assert_eq!(
             imported.key_usages(),
             &[rcgen::KeyUsagePurpose::KeyCertSign]
@@ -197,10 +219,8 @@ fn independent_backend_controls_envelopes_and_the_entire_key_lifecycle() {
         }));
         let mut trailing = ca.der().to_vec();
         trailing.push(0);
-        assert!(pki::issuer_from_der(&trailing, pki::generate_jwt_keypair().unwrap()).is_err());
-        assert!(
-            pki::issuer_from_der(&ca.der()[..10], pki::generate_jwt_keypair().unwrap()).is_err()
-        );
+        assert!(pki::issuer_from_der(&trailing, pki::generate_keypair().unwrap()).is_err());
+        assert!(pki::issuer_from_der(&ca.der()[..10], pki::generate_keypair().unwrap()).is_err());
     }
     let drops = Arc::new(AtomicUsize::new(0));
     let non_exportable = pki::KeyPair::new(Box::new(Key {

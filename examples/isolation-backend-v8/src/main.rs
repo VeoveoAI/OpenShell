@@ -45,9 +45,7 @@ enum Command {
 async fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Serve { state_dir } => {
-            rustls::crypto::aws_lc_rs::default_provider()
-                .install_default()
-                .ok();
+            openshell_crypto::tls::ensure_default_provider();
             js_sbx::lifecycle::serve(state_dir).await?;
         }
         Command::Driver {

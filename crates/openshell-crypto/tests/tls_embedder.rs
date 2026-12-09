@@ -7,11 +7,11 @@
 fn library_initialization_preserves_embedder_policy() {
     // Separate test executable: process-default state cannot leak from other tests.
     let mut host = openshell_crypto::tls::provider();
-    host.cipher_suites.truncate(1);
+    host.kx_groups.truncate(1);
     host.install_default().unwrap();
     let installed = openshell_crypto::tls::ensure_default_provider();
-    assert_eq!(installed.cipher_suites.len(), 1);
-    assert!(openshell_crypto::tls::provider().cipher_suites.len() > 1);
+    assert_eq!(installed.kx_groups.len(), 1);
+    assert!(openshell_crypto::tls::provider().kx_groups.len() > 1);
     let client = openshell_crypto::tls::client_builder()
         .with_root_certificates(rustls::RootCertStore::empty())
         .with_no_client_auth();

@@ -122,6 +122,9 @@ def main() -> None:
         edge("rustls-openssl", "openssl-sys"),
         edge("openshell-crypto", "jsonwebtoken-openssl"),
         edge("jsonwebtoken-openssl", "openssl"),
+        edge("openshell-crypto", "veoveo-jose"),
+        edge("veoveo-jose", "aws-lc-rs"),
+        edge("veoveo-jose", "sha2"),
     ]
     failures: list[AssertionError] = []
 
@@ -168,6 +171,7 @@ def main() -> None:
             "openssl-src",
             "rustls-openssl",
             "jsonwebtoken-openssl",
+            "veoveo-jose",
             "ring",
             "sha2",
             "hmac",

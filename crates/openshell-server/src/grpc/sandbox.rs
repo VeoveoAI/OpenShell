@@ -3851,11 +3851,13 @@ fn supervisor_supports_no_login_shell(remote_sshid: &[u8]) -> bool {
     remote_sshid.starts_with(OPENSHELL_SSHID_PREFIX)
 }
 
-/// russh client config for exec relays.
+/// russh client config for exec relays. It offers only the sandbox SSH
+/// profile, as the sandbox's server does.
 fn exec_ssh_client_config() -> russh::client::Config {
     russh::client::Config {
         keepalive_interval: Some(EXEC_KEEPALIVE_INTERVAL),
         keepalive_max: EXEC_KEEPALIVE_MAX,
+        preferred: openshell_core::ssh_profile::preferred(),
         ..Default::default()
     }
 }

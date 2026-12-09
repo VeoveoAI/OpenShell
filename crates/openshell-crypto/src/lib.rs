@@ -3,10 +3,11 @@
 
 //! Backend-neutral crypto operations and library-specific protocol adapters.
 //!
-//! AWS-LC is the default; an opt-in system-OpenSSL backend supports explicit selection. This crate
-//! does not enable FIPS mode, change algorithms, or attest dependency-owned crypto.
-//! See the crate README for
-//! initialization, key ownership, and dependency coverage boundaries.
+//! AWS-LC is the default; an opt-in system-OpenSSL backend supports explicit selection. The
+//! default backend applies Veoveo's cryptography profile (CNSA 2.0): TLS 1.3 with
+//! `TLS_AES_256_GCM_SHA384` and ML-KEM-1024 first, P-384 certificates, and ML-DSA-87 JWS.
+//! This crate does not enable FIPS mode or attest dependency-owned crypto. See the crate
+//! README for initialization, key ownership, and dependency coverage boundaries.
 
 pub mod aead;
 #[cfg(feature = "aws-lc")]
@@ -15,6 +16,7 @@ mod aws_lc;
 mod openssl_backend;
 #[cfg(feature = "openssl")]
 pub use openssl_backend::OpenSsl;
+pub mod jws;
 pub mod jwt;
 pub mod pki;
 pub mod tls;
@@ -124,7 +126,17 @@ pub trait ProtocolBackend: CryptoBackend {
     /// Import a persisted PKCS#8 DER private key using this backend.
     fn import_keypair_der(&self, der: &[u8]) -> Result<pki::KeyPair, rcgen::Error>;
     /// JWT signing, verification, and JWK operations; claims validation stays in jsonwebtoken.
+    /// Used only for tokens from outside identity providers.
     fn jwt_provider(&self) -> &'static jsonwebtoken::crypto::CryptoProvider;
+    /// Generate an ML-DSA-87 JWS signing key and its PKCS#8 document (RFC 9881).
+    /// A backend without ML-DSA-87 returns [`jws::JwsError::Unsupported`].
+    fn generate_jws_key(
+        &self,
+    ) -> Result<(jws::SigningKey, zeroize::Zeroizing<Vec<u8>>), jws::JwsError>;
+    /// Import an ML-DSA-87 PKCS#8 private key.
+    fn import_jws_key(&self, pkcs8_der: &[u8]) -> Result<jws::SigningKey, jws::JwsError>;
+    /// Admit a raw 2,592-byte ML-DSA-87 public key for JWS verification.
+    fn jws_verifying_key(&self, public_key: &[u8]) -> Result<jws::VerifyingKey, jws::JwsError>;
 }
 
 /// Explicit backend context for embedders and contract tests.
@@ -313,19 +325,19 @@ mod tests {
     }
 
     #[test]
-    fn jwt_preserves_eddsa_and_claim_validation() {
+    fn jwt_preserves_es384_and_claim_validation() {
         use jsonwebtoken::errors::ErrorKind;
-        let key = pki::generate_jwt_keypair().unwrap();
-        assert_eq!(key.algorithm(), &rcgen::PKCS_ED25519);
+        let key = pki::generate_keypair().unwrap();
+        assert_eq!(key.algorithm(), &rcgen::PKCS_ECDSA_P384_SHA384);
         let signing =
-            jsonwebtoken::EncodingKey::from_ed_pem(key.serialize_pem().unwrap().as_bytes())
+            jsonwebtoken::EncodingKey::from_ec_pem(key.serialize_pem().unwrap().as_bytes())
                 .unwrap();
         let verifying =
-            jsonwebtoken::DecodingKey::from_ed_pem(key.public_key_pem().as_bytes()).unwrap();
-        let header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::EdDSA);
+            jsonwebtoken::DecodingKey::from_ec_pem(key.public_key_pem().as_bytes()).unwrap();
+        let header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES384);
         let claims = serde_json::json!({"sub":"sandbox", "iss":"gateway", "exp":4_000_000_000_u64});
         let token = jwt::encode(&header, &claims, &signing).unwrap();
-        let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::EdDSA);
+        let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::ES384);
         validation.set_issuer(&["gateway"]);
         let decoded = jwt::decode::<serde_json::Value>(&token, &verifying, &validation).unwrap();
         assert_eq!(decoded.claims, claims);
@@ -433,6 +445,17 @@ mod tests {
         fn jwt_provider(&self) -> &'static jsonwebtoken::crypto::CryptoProvider {
             aws_lc::AwsLc.jwt_provider()
         }
+        fn generate_jws_key(
+            &self,
+        ) -> Result<(jws::SigningKey, zeroize::Zeroizing<Vec<u8>>), jws::JwsError> {
+            Err(jws::JwsError::Signing)
+        }
+        fn import_jws_key(&self, pkcs8: &[u8]) -> Result<jws::SigningKey, jws::JwsError> {
+            aws_lc::AwsLc.import_jws_key(pkcs8)
+        }
+        fn jws_verifying_key(&self, public_key: &[u8]) -> Result<jws::VerifyingKey, jws::JwsError> {
+            aws_lc::AwsLc.jws_verifying_key(public_key)
+        }
     }
 
     #[test]
@@ -453,9 +476,13 @@ mod tests {
         assert!(
             context
                 .backend()
-                .generate_keypair(&rcgen::PKCS_ED25519)
+                .generate_keypair(&rcgen::PKCS_ECDSA_P384_SHA384)
                 .is_err()
         );
+        assert!(matches!(
+            context.backend().generate_jws_key(),
+            Err(jws::JwsError::Signing)
+        ));
         assert_eq!(
             context.verify_posture(true),
             Err(CryptoError::UnsupportedPosture)

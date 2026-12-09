@@ -10,21 +10,19 @@
 //! typed credentials for supervisor middleware and gateway interceptors and
 //! publishes the corresponding JWKS metadata.
 //!
-//! Algorithm: `EdDSA` (Ed25519). Pinned via `Validation::algorithms` to
-//! prevent algorithm-confusion attacks.
+//! Algorithm: ML-DSA-87 compact JWS (RFC 9964) through `openshell_crypto::jws`.
+//! Verification accepts only that algorithm, so a token of another algorithm
+//! is refused before any key is used.
 
 use super::authenticator::{AuthFailureReason, AuthMechanism};
 use super::authenticator::{AuthRejection, Authentication, Authenticator, bearer_credential};
 use super::principal::{Principal, SandboxIdentitySource, SandboxPrincipal};
 use async_trait::async_trait;
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use jsonwebtoken::{Algorithm, EncodingKey, Header, decode_header};
-use openshell_crypto::jwt::encode;
+use openshell_crypto::jws;
 pub use openshell_extension_core::{
     EXTENSION_JWT_TYP, ExtensionAudience, ExtensionCallerKind, ExtensionJwtClaims,
     MAX_EXTENSION_TOKEN_TTL,
 };
-use rustls::pki_types::pem::{PemObject, SectionKind};
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
 use std::{
@@ -33,7 +31,6 @@ use std::{
 };
 use tonic::Status;
 use tracing::warn;
-use x509_parser::{oid_registry::OID_SIG_ED25519, prelude::FromDer, x509::SubjectPublicKeyInfo};
 
 use openshell_core::SandboxSessionId;
 use openshell_core::jwt::{
@@ -61,21 +58,22 @@ pub struct GatewayJwks {
     pub keys: Vec<GatewayJwk>,
 }
 
-/// Ed25519 public key entry in the gateway JWKS.
+/// ML-DSA-87 public key entry in the gateway JWKS: an RFC 9964 `AKP` key
+/// whose `pub` is the raw public key and whose `kid` is its thumbprint.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GatewayJwk {
     pub kty: &'static str,
-    pub crv: &'static str,
     pub alg: &'static str,
     #[serde(rename = "use")]
     pub key_use: &'static str,
     pub kid: String,
-    pub x: String,
+    #[serde(rename = "pub")]
+    pub public_key: String,
 }
 
 /// Mints typed extension JWTs and publishes their verification metadata.
 pub struct ExtensionJwtIssuer {
-    encoding_key: EncodingKey,
+    signing_key: jws::SigningKey,
     kid: String,
     issuer: String,
     gateway_audience: String,
@@ -136,7 +134,7 @@ impl SandboxSessionJwtAuthority {
         ttl: Option<Duration>,
     ) -> Result<Self, String> {
         let clock = Arc::new(SystemJwtClock);
-        let issuer = SessionJwtIssuer::from_ed25519_pem(
+        let issuer = SessionJwtIssuer::from_pkcs8_pem(
             signing_key_pem,
             key_id.clone(),
             gateway_id,
@@ -144,6 +142,13 @@ impl SandboxSessionJwtAuthority {
             clock.clone(),
         )
         .map_err(|error| error.to_string())?;
+        // The issuer holds a key whose thumbprint is `key_id`; a public key
+        // with another thumbprint belongs to a different key.
+        if jws::VerifyingKey::from_spki_pem(public_key_pem)
+            .is_ok_and(|public_key| public_key.key_id() != key_id)
+        {
+            return Err("private and public keys do not match".to_string());
+        }
         let verification_keys = vec![SessionVerificationKey {
             key_id,
             public_key_pem: public_key_pem.to_vec(),
@@ -365,7 +370,9 @@ impl Authenticator for SandboxSessionJwtAuthenticator {
         let Some(token) = bearer_credential(headers) else {
             return Ok(Authentication::NotApplicable);
         };
-        let Ok(header) = decode_header(token) else {
+        // Route by `typ` without interpreting `alg`: a session-typed token of
+        // another algorithm is this authenticator's to refuse.
+        let Ok(header) = jws::decode_header(token) else {
             return Ok(Authentication::NotApplicable);
         };
         if header.typ.as_deref() != Some(GATEWAY_SESSION_JWT_TYPE) {
@@ -412,18 +419,19 @@ impl ExtensionJwtIssuer {
         gateway_id: &str,
         ttl: Duration,
     ) -> Result<Self, String> {
-        crate::install_jsonwebtoken_crypto_provider();
-
         if ttl.is_zero() {
             return Err("gateway token TTL must be positive".to_string());
         }
 
-        let encoding_key = EncodingKey::from_ed_pem(signing_key_pem)
-            .map_err(|e| format!("failed to parse Ed25519 signing key PEM: {e}"))?;
-        let jwks = GatewayJwks::from_public_key_pem(public_key_pem, kid.clone())?;
+        let signing_key = jws::SigningKey::from_pkcs8_pem(signing_key_pem)
+            .map_err(|e| format!("failed to parse ML-DSA-87 signing key PEM: {e}"))?;
+        let jwks = GatewayJwks::from_public_key_pem(public_key_pem, &kid)?;
+        if signing_key.key_id() != kid {
+            return Err("ML-DSA-87 signing key does not match the key ID and public key".into());
+        }
         let identity = format!("openshell-gateway:{gateway_id}");
         Ok(Self {
-            encoding_key,
+            signing_key,
             kid,
             issuer: identity.clone(),
             gateway_audience: identity,
@@ -505,15 +513,15 @@ impl ExtensionJwtIssuer {
             caller_kind,
             sandbox_id,
         };
-        let mut header = Header::new(Algorithm::EdDSA);
-        header.kid = Some(self.kid.clone());
         // Explicit typing so an extension that requires this `typ` cannot be
         // handed a sandbox-to-gateway bootstrap token signed by the same key.
-        header.typ = Some(EXTENSION_JWT_TYP.to_string());
-        let token = encode(&header, &claims, &self.encoding_key).map_err(|e| {
-            warn!(error = %e, "failed to mint extension JWT");
-            Status::internal("failed to mint extension token")
-        })?;
+        let token = self
+            .signing_key
+            .sign(Some(EXTENSION_JWT_TYP), &claims)
+            .map_err(|e| {
+                warn!(error = %e, "failed to mint extension JWT");
+                Status::internal("failed to mint extension token")
+            })?;
         Ok(MintedToken {
             token,
             expires_at_ms: exp.saturating_mul(1000),
@@ -539,32 +547,21 @@ impl ExtensionJwtIssuer {
 }
 
 impl GatewayJwks {
-    fn from_public_key_pem(public_key_pem: &[u8], kid: String) -> Result<Self, String> {
-        let item = <(SectionKind, Vec<u8>)>::pem_slice_iter(public_key_pem)
-            .next()
-            .transpose()
-            .map_err(|e| format!("failed to parse Ed25519 public key PEM for JWKS: {e}"))?;
-        let Some((SectionKind::PublicKey, der)) = item else {
-            return Err("Ed25519 public key PEM does not contain a PUBLIC KEY block".into());
-        };
-        let (remainder, spki) = SubjectPublicKeyInfo::from_der(der.as_ref())
-            .map_err(|e| format!("failed to parse SubjectPublicKeyInfo for JWKS: {e}"))?;
-        if !remainder.is_empty() || spki.algorithm.algorithm != OID_SIG_ED25519 {
-            return Err("public key is not an RFC 8410 Ed25519 SubjectPublicKeyInfo key".into());
+    /// Publish an RFC 9881 ML-DSA-87 `PUBLIC KEY` PEM whose thumbprint is `kid`.
+    fn from_public_key_pem(public_key_pem: &[u8], kid: &str) -> Result<Self, String> {
+        let key = jws::VerifyingKey::from_spki_pem(public_key_pem)
+            .map_err(|e| format!("failed to parse ML-DSA-87 public key PEM for JWKS: {e}"))?;
+        if key.key_id() != kid {
+            return Err("ML-DSA-87 key ID is not the public key's RFC 7638 thumbprint".into());
         }
-        let raw_key = spki.subject_public_key.data.as_ref();
-        if raw_key.len() != 32 {
-            return Err("Ed25519 public key must be 32 bytes".to_string());
-        }
-
+        let jwk = key.to_jwk();
         Ok(Self {
             keys: vec![GatewayJwk {
-                kty: "OKP",
-                crv: "Ed25519",
-                alg: "EdDSA",
+                kty: jws::KEY_TYPE,
+                alg: jws::ALGORITHM,
                 key_use: "sig",
-                kid,
-                x: URL_SAFE_NO_PAD.encode(raw_key),
+                kid: key.key_id().to_string(),
+                public_key: jwk.public_key,
             }],
         })
     }
@@ -582,8 +579,16 @@ fn now_secs() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jsonwebtoken::{DecodingKey, Validation, decode};
     use openshell_bootstrap::jwt::generate_jwt_key;
+    use openshell_crypto::jws::{Validation, VerifyingKey};
+
+    fn decode<T: serde::de::DeserializeOwned>(
+        token: &str,
+        key: &VerifyingKey,
+        validation: &Validation,
+    ) -> Result<T, jws::JwsError> {
+        key.decode(token, validation)
+    }
 
     fn issuer(ttl: Duration) -> ExtensionJwtIssuer {
         let mat = generate_jwt_key().expect("jwt key");
@@ -710,7 +715,7 @@ mod tests {
             Duration::from_mins(15),
         )
         .expect("issuer");
-        let decoding_key = DecodingKey::from_ed_pem(mat.public_key_pem.as_bytes()).unwrap();
+        let decoding_key = VerifyingKey::from_spki_pem(mat.public_key_pem.as_bytes()).unwrap();
 
         let gateway = issuer
             .mint_extension_token(
@@ -720,13 +725,12 @@ mod tests {
                 Duration::from_mins(5),
             )
             .expect("gateway token");
-        let mut validation = Validation::new(Algorithm::EdDSA);
+        let mut validation = Validation::default();
         validation.set_issuer(&["openshell-gateway:gateway-a"]);
         validation.set_audience(&["urn:openshell:extension:middleware:scanner"]);
         validation.set_required_spec_claims(&["iss", "aud", "sub", "iat", "exp"]);
         let claims = decode::<ExtensionJwtClaims>(&gateway.token, &decoding_key, &validation)
-            .expect("valid extension token")
-            .claims;
+            .expect("valid extension token");
         assert_eq!(claims.sub, "openshell-gateway:gateway-a");
         assert_eq!(claims.caller_kind, ExtensionCallerKind::Gateway);
         assert_eq!(claims.sandbox_id, None);
@@ -742,8 +746,7 @@ mod tests {
             )
             .expect("supervisor token");
         let claims = decode::<ExtensionJwtClaims>(&supervisor.token, &decoding_key, &validation)
-            .expect("valid supervisor extension token")
-            .claims;
+            .expect("valid supervisor extension token");
         assert_eq!(claims.sub, "spiffe://openshell/sandbox/sandbox-a");
         assert_eq!(claims.caller_kind, ExtensionCallerKind::Supervisor);
         assert_eq!(claims.sandbox_id.as_deref(), Some("sandbox-a"));
@@ -760,10 +763,9 @@ mod tests {
                 Duration::from_mins(5),
             )
             .expect("extension token");
-        assert_eq!(
-            decode_header(&extension.token).unwrap().typ.as_deref(),
-            Some(EXTENSION_JWT_TYP)
-        );
+        let header = jws::decode_header(&extension.token).unwrap();
+        assert_eq!(header.typ.as_deref(), Some(EXTENSION_JWT_TYP));
+        assert_eq!(header.alg, jws::ALGORITHM);
     }
 
     #[test]
@@ -785,8 +787,8 @@ mod tests {
                 Duration::from_mins(1),
             )
             .expect("token");
-        let decoding_key = DecodingKey::from_ed_pem(mat.public_key_pem.as_bytes()).unwrap();
-        let mut validation = Validation::new(Algorithm::EdDSA);
+        let decoding_key = VerifyingKey::from_spki_pem(mat.public_key_pem.as_bytes()).unwrap();
+        let mut validation = Validation::default();
         validation.set_issuer(&["openshell-gateway:gateway-a"]);
         validation.set_audience(&["service-b"]);
         assert!(decode::<ExtensionJwtClaims>(&minted.token, &decoding_key, &validation).is_err());
@@ -851,7 +853,7 @@ mod tests {
     }
 
     #[test]
-    fn jwks_contains_public_ed25519_key_without_pem_material() {
+    fn jwks_contains_only_the_public_ml_dsa_87_key_without_pem_material() {
         let mat = generate_jwt_key().expect("jwt key");
         let issuer = ExtensionJwtIssuer::from_pem(
             mat.signing_key_pem.as_bytes(),
@@ -865,15 +867,57 @@ mod tests {
         assert_eq!(jwks.keys.len(), 1);
         let key = &jwks.keys[0];
         assert_eq!(key.kid, mat.kid);
-        assert_eq!(key.kty, "OKP");
-        assert_eq!(key.crv, "Ed25519");
-        assert_eq!(key.alg, "EdDSA");
+        assert_eq!(key.kty, "AKP");
+        assert_eq!(key.alg, "ML-DSA-87");
         assert_eq!(key.key_use, "sig");
-        assert_eq!(URL_SAFE_NO_PAD.decode(&key.x).unwrap().len(), 32);
 
-        let json = serde_json::to_string(jwks).expect("JSON");
-        assert!(!json.contains("BEGIN PUBLIC KEY"));
-        assert!(!json.contains("PRIVATE"));
-        assert!(json.contains(r#""use":"sig""#));
+        let json = serde_json::to_value(jwks).expect("JSON");
+        let served = &json["keys"][0];
+        let mut fields = served.as_object().unwrap().keys().collect::<Vec<_>>();
+        fields.sort();
+        assert_eq!(fields, ["alg", "kid", "kty", "pub", "use"]);
+        // The served key verifies the issuer's tokens.
+        let jwk: jws::Jwk = serde_json::from_value(served.clone()).unwrap();
+        let verifying = VerifyingKey::from_jwk(&jwk).unwrap();
+        let token = issuer
+            .mint_extension_token(
+                &extension_audience("service"),
+                ExtensionCallerKind::Gateway,
+                None,
+                Duration::from_mins(1),
+            )
+            .unwrap();
+        let mut validation = Validation::default();
+        validation.set_audience(&["service"]);
+        decode::<ExtensionJwtClaims>(&token.token, &verifying, &validation).unwrap();
+        let text = json.to_string();
+        assert!(!text.contains("BEGIN PUBLIC KEY"));
+        assert!(!text.contains("PRIVATE"));
+    }
+
+    #[test]
+    fn issuers_refuse_classical_or_mismatched_keys() {
+        let mat = generate_jwt_key().expect("jwt key");
+        let other = generate_jwt_key().expect("jwt key");
+        let issuer = |signing: &str, public: &str, kid: &str| {
+            ExtensionJwtIssuer::from_pem(
+                signing.as_bytes(),
+                public.as_bytes(),
+                kid.to_string(),
+                "gateway-a",
+                Duration::from_mins(15),
+            )
+        };
+        assert!(issuer(&mat.signing_key_pem, &other.public_key_pem, &other.kid).is_err());
+        assert!(issuer(&mat.signing_key_pem, &mat.public_key_pem, &other.kid).is_err());
+        let p384 = openshell_crypto::pki::generate_keypair().unwrap();
+        assert!(
+            issuer(
+                &p384.serialize_pem().unwrap(),
+                &p384.public_key_pem(),
+                &mat.kid
+            )
+            .is_err()
+        );
     }
 }

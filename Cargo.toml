@@ -132,6 +132,9 @@ jsonwebtoken = { version = "10", default-features = false, features = ["use_pem"
 zeroize = { version = "1", features = ["derive"] }
 getrandom = "0.3"
 aws-lc-rs = "1.16"
+# ML-DSA-87 compact JWS (RFC 9964) shared with the rest of Veoveo. Only
+# openshell-crypto may depend on it; deny.toml enforces that boundary.
+veoveo-jose = { git = "https://github.com/VeoveoAI/veoveo-core", rev = "559157ce1223890edf94b581446b611431d9b0a1" }
 spiffe = { version = "0.15", default-features = false, features = ["workload-api-jwt", "jwt-verify-aws-lc-rs", "tracing"] }
 
 # Filesystem embedding

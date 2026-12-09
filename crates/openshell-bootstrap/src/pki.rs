@@ -18,11 +18,11 @@ pub struct PkiBundle {
     pub server_key_pem: String,
     pub client_cert_pem: String,
     pub client_key_pem: String,
-    /// PKCS#8 PEM Ed25519 private key for minting per-sandbox JWTs.
+    /// PKCS#8 PEM ML-DSA-87 private key for minting per-sandbox JWTs.
     pub jwt_signing_key_pem: String,
-    /// SPKI PEM Ed25519 public key, paired with `jwt_signing_key_pem`.
+    /// SPKI PEM ML-DSA-87 public key, paired with `jwt_signing_key_pem`.
     pub jwt_public_key_pem: String,
-    /// Stable identifier embedded in the `kid` header of every minted JWT.
+    /// The public key's RFC 7638 thumbprint, the `kid` of every minted JWT.
     pub jwt_key_id: String,
 }
 
@@ -44,14 +44,23 @@ pub const DEFAULT_SERVER_SANS: &[&str] = &[
     "::1",
 ];
 
+/// Server and client certificates issued by the gateway CA.
+pub struct LeafCertificates {
+    pub server_cert_pem: String,
+    pub server_key_pem: String,
+    pub client_cert_pem: String,
+    pub client_key_pem: String,
+}
+
 /// Generate a complete PKI bundle: CA, server cert, and client cert.
 ///
 /// `extra_sans` are additional Subject Alternative Names to add to the server
 /// certificate (e.g. the remote host's IP or hostname for remote deployments).
 ///
-/// Certificate validity uses the `rcgen` defaults (1975–4096), which effectively
-/// never expire. This is appropriate for an internal dev-cluster PKI where certs
-/// are ephemeral to the cluster's lifetime.
+/// Every key is P-384 and every certificate expires: the CA after
+/// [`openshell_crypto::pki::CA_LIFETIME`] and the server and client
+/// certificates after [`openshell_crypto::pki::LEAF_LIFETIME`]. `generate-certs`
+/// renews them before they expire.
 pub fn generate_pki(extra_sans: &[String]) -> Result<PkiBundle> {
     // --- CA ---
     let ca_key = openshell_crypto::pki::generate_keypair()
@@ -68,11 +77,55 @@ pub fn generate_pki(extra_sans: &[String]) -> Result<PkiBundle> {
     ca_params
         .distinguished_name
         .push(DnType::CommonName, "openshell-ca");
+    openshell_crypto::pki::CA_LIFETIME.apply(&mut ca_params);
 
     let ca_cert = openshell_crypto::pki::self_signed(ca_params, &ca_key)
         .into_diagnostic()
         .wrap_err("failed to self-sign CA certificate")?;
+    let ca_cert_pem = ca_cert.pem();
+    let ca_key_pem = ca_key.serialize_pem().into_diagnostic()?;
+    let leaves = issue_leaves_with(&ca_cert.into_issuer(ca_key), extra_sans)?;
 
+    // --- JWT signing key (ML-DSA-87, used to mint per-sandbox identity tokens) ---
+    let JwtKeyMaterial {
+        signing_key_pem: jwt_signing_key_pem,
+        public_key_pem: jwt_public_key_pem,
+        kid: jwt_key_id,
+    } = generate_jwt_key().wrap_err("failed to generate JWT signing key")?;
+
+    Ok(PkiBundle {
+        ca_cert_pem,
+        ca_key_pem,
+        server_cert_pem: leaves.server_cert_pem,
+        server_key_pem: leaves.server_key_pem,
+        client_cert_pem: leaves.client_cert_pem,
+        client_key_pem: leaves.client_key_pem,
+        jwt_signing_key_pem,
+        jwt_public_key_pem,
+        jwt_key_id,
+    })
+}
+
+/// Issue fresh server and client certificates from an existing CA, keeping
+/// the CA and therefore every client's trust in it.
+pub fn issue_leaves(
+    ca_cert_pem: &str,
+    ca_key_pem: &str,
+    extra_sans: &[String],
+) -> Result<LeafCertificates> {
+    let ca_key = openshell_crypto::pki::KeyPair::from_pem(ca_key_pem)
+        .into_diagnostic()
+        .wrap_err("failed to import CA key")?;
+    let issuer = openshell_crypto::pki::issuer_from_pem(ca_cert_pem, ca_key)
+        .into_diagnostic()
+        .wrap_err("failed to load CA certificate")?;
+    issue_leaves_with(&issuer, extra_sans)
+}
+
+fn issue_leaves_with(
+    issuer: &rcgen::Issuer<'_, openshell_crypto::pki::KeyPair>,
+    extra_sans: &[String],
+) -> Result<LeafCertificates> {
     // --- Server cert ---
     let server_key = openshell_crypto::pki::generate_keypair()
         .into_diagnostic()
@@ -86,11 +139,11 @@ pub fn generate_pki(extra_sans: &[String]) -> Result<PkiBundle> {
     server_params
         .distinguished_name
         .push(DnType::CommonName, "openshell-server");
+    openshell_crypto::pki::LEAF_LIFETIME.apply(&mut server_params);
 
-    let server_cert =
-        openshell_crypto::pki::signed_by(server_params, &server_key, &ca_cert, &ca_key)
-            .into_diagnostic()
-            .wrap_err("failed to sign server certificate")?;
+    let server_cert = openshell_crypto::pki::signed_by_issuer(server_params, &server_key, issuer)
+        .into_diagnostic()
+        .wrap_err("failed to sign server certificate")?;
 
     // --- User client cert (CLI only; sandboxes use bearer identity) ---
     let client_key = openshell_crypto::pki::generate_keypair()
@@ -106,29 +159,17 @@ pub fn generate_pki(extra_sans: &[String]) -> Result<PkiBundle> {
     client_params
         .distinguished_name
         .push(DnType::OrganizationalUnitName, "openshell-user");
+    openshell_crypto::pki::LEAF_LIFETIME.apply(&mut client_params);
 
-    let client_cert =
-        openshell_crypto::pki::signed_by(client_params, &client_key, &ca_cert, &ca_key)
-            .into_diagnostic()
-            .wrap_err("failed to sign client certificate")?;
+    let client_cert = openshell_crypto::pki::signed_by_issuer(client_params, &client_key, issuer)
+        .into_diagnostic()
+        .wrap_err("failed to sign client certificate")?;
 
-    // --- JWT signing key (Ed25519, used to mint per-sandbox identity tokens) ---
-    let JwtKeyMaterial {
-        signing_key_pem: jwt_signing_key_pem,
-        public_key_pem: jwt_public_key_pem,
-        kid: jwt_key_id,
-    } = generate_jwt_key().wrap_err("failed to generate JWT signing key")?;
-
-    Ok(PkiBundle {
-        ca_cert_pem: ca_cert.pem(),
-        ca_key_pem: ca_key.serialize_pem().into_diagnostic()?,
+    Ok(LeafCertificates {
         server_cert_pem: server_cert.pem(),
         server_key_pem: server_key.serialize_pem().into_diagnostic()?,
         client_cert_pem: client_cert.pem(),
         client_key_pem: client_key.serialize_pem().into_diagnostic()?,
-        jwt_signing_key_pem,
-        jwt_public_key_pem,
-        jwt_key_id,
     })
 }
 
@@ -173,7 +214,66 @@ mod tests {
         assert!(bundle.client_key_pem.contains("BEGIN PRIVATE KEY"));
         assert!(bundle.jwt_signing_key_pem.contains("BEGIN PRIVATE KEY"));
         assert!(bundle.jwt_public_key_pem.contains("BEGIN PUBLIC KEY"));
-        assert_eq!(bundle.jwt_key_id.len(), 32, "kid is 16 bytes hex-encoded");
+        assert_eq!(bundle.jwt_key_id.len(), 43, "kid is an RFC 7638 thumbprint");
+    }
+
+    #[test]
+    fn generate_pki_uses_p384_and_bounded_lifetimes() {
+        use openshell_crypto::pki::{BACKDATE, CA_LIFETIME, LEAF_LIFETIME, inspect_pem};
+
+        let bundle = generate_pki(&[]).expect("generate_pki failed");
+        for (name, pem, lifetime) in [
+            ("ca", &bundle.ca_cert_pem, CA_LIFETIME),
+            ("server", &bundle.server_cert_pem, LEAF_LIFETIME),
+            ("client", &bundle.client_cert_pem, LEAF_LIFETIME),
+        ] {
+            let info = inspect_pem(pem).expect("certificate");
+            assert!(info.follows_profile(), "{name} must be P-384");
+            assert_eq!(
+                info.not_after.duration_since(info.not_before).unwrap(),
+                lifetime.validity + BACKDATE,
+                "{name} validity"
+            );
+        }
+        for key in [
+            &bundle.ca_key_pem,
+            &bundle.server_key_pem,
+            &bundle.client_key_pem,
+        ] {
+            let key = openshell_crypto::pki::KeyPair::from_pem(key).expect("key");
+            assert_eq!(key.algorithm(), &rcgen::PKCS_ECDSA_P384_SHA384);
+        }
+    }
+
+    #[test]
+    fn issue_leaves_keeps_the_ca() {
+        use rustls::client::danger::ServerCertVerifier as _;
+        use x509_parser::pem::parse_x509_pem;
+
+        let bundle = generate_pki(&[]).expect("generate_pki failed");
+        let leaves = issue_leaves(&bundle.ca_cert_pem, &bundle.ca_key_pem, &[])
+            .expect("issue_leaves failed");
+        assert_ne!(leaves.server_cert_pem, bundle.server_cert_pem);
+        let der = |pem: &str| -> rustls::pki_types::CertificateDer<'static> {
+            parse_x509_pem(pem.as_bytes()).unwrap().1.contents.into()
+        };
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(der(&bundle.ca_cert_pem)).unwrap();
+        let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+            std::sync::Arc::new(roots),
+            openshell_crypto::tls::configuration_provider(),
+        )
+        .build()
+        .unwrap();
+        verifier
+            .verify_server_cert(
+                &der(&leaves.server_cert_pem),
+                &[],
+                &rustls::pki_types::ServerName::try_from("localhost").unwrap(),
+                &[],
+                rustls::pki_types::UnixTime::now(),
+            )
+            .expect("reissued server certificate chains to the existing CA");
     }
 
     #[test]

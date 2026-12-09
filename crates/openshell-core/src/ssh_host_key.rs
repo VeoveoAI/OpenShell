@@ -31,12 +31,15 @@ const FINGERPRINT_PREFIX: &str = "SHA256:";
 const UNVERIFIED: &str = "unverified";
 /// The only host key type a gateway issues. A second type needs its name
 /// here, in `HostKeyAlgorithms`, and its own blob check in the gate.
-const HOST_KEY_ALGORITHM: &str = "ssh-ed25519";
+pub const HOST_KEY_ALGORITHM: &str = "ecdsa-sha2-nistp384";
 const PIN_HEADER: &str =
     "# Managed by OpenShell. Rewritten from the gateway-published fingerprint; do not edit.\n";
-/// `string "ssh-ed25519"`, then the length prefix of the 32-byte key.
-const ED25519_BLOB_PREFIX: &[u8] = b"\0\0\0\x0bssh-ed25519\0\0\0\x20";
-const ED25519_KEY_LEN: usize = 32;
+/// `string "ecdsa-sha2-nistp384"`, `string "nistp384"`, then the length
+/// prefix of the 97-byte uncompressed point (RFC 5656).
+const NISTP384_BLOB_PREFIX: &[u8] = b"\0\0\0\x13ecdsa-sha2-nistp384\0\0\0\x08nistp384\0\0\0\x61";
+const NISTP384_POINT_LEN: usize = 97;
+/// The first byte of an uncompressed elliptic curve point (SEC 1).
+const UNCOMPRESSED_POINT: u8 = 0x04;
 /// The longest identification line of RFC 4253, with its line ending. Every
 /// `ssh` release reads a line this short whole; older ones split a longer one.
 const MAX_BANNER_LINE_LEN: usize = 255;
@@ -507,7 +510,7 @@ impl HostKeyCheck {
         fields: &[u8],
     ) -> Result<GatePhase, HostKeyError> {
         let host_key = matches!(message, MSG_KEX_REPLY | MSG_KEX_GEX_REPLY)
-            .then(|| ed25519_host_key(fields))
+            .then(|| nistp384_host_key(fields))
             .flatten();
         match (awaited, message, host_key) {
             (GatePhase::KexInit, MSG_KEXINIT, _) if first_kex_packet_follows(fields) == Some(0) => {
@@ -521,7 +524,7 @@ impl HostKeyCheck {
             (GatePhase::GroupOrReply, MSG_KEX_REPLY, None) => Ok(GatePhase::Reply),
             (GatePhase::NewKeys, MSG_NEWKEYS, _) => Ok(GatePhase::Done),
             (GatePhase::GroupOrReply | GatePhase::Reply, MSG_NEWKEYS, _) => Err(
-                HostKeyError::Malformed("key exchange finished without an Ed25519 host key"),
+                HostKeyError::Malformed("key exchange finished without an ECDSA P-384 host key"),
             ),
             _ => Err(HostKeyError::Malformed(
                 "packet outside the key exchange order",
@@ -560,7 +563,7 @@ impl HostKeyGate {
     /// to `ssh` now. Lines are released whole up to the `SSH-` identification
     /// line. Then exactly these packets are released whole, in this order:
     /// KEXINIT, the group of a group exchange if there is one, the key
-    /// exchange reply once its Ed25519 host key is pinned, and NEWKEYS.
+    /// exchange reply once its ECDSA P-384 host key is pinned, and NEWKEYS.
     /// Everything after NEWKEYS passes through.
     ///
     /// On an error nothing from this call is released, and every later call
@@ -626,13 +629,14 @@ fn first_kex_packet_follows(fields: &[u8]) -> Option<u8> {
     rest.first().copied()
 }
 
-/// The first string of a key exchange reply, when it is exactly an Ed25519
-/// public key blob.
-fn ed25519_host_key(fields: &[u8]) -> Option<&[u8]> {
+/// The first string of a key exchange reply, when it is exactly an ECDSA
+/// P-384 public key blob with an uncompressed point.
+fn nistp384_host_key(fields: &[u8]) -> Option<&[u8]> {
     let (length, rest) = fields.split_first_chunk::<4>()?;
     let blob = rest.get(..usize::try_from(u32::from_be_bytes(*length)).ok()?)?;
-    let key = blob.strip_prefix(ED25519_BLOB_PREFIX)?;
-    (key.len() == ED25519_KEY_LEN).then_some(blob)
+    let point = blob.strip_prefix(NISTP384_BLOB_PREFIX)?;
+    (point.len() == NISTP384_POINT_LEN && point.first() == Some(&UNCOMPRESSED_POINT))
+        .then_some(blob)
 }
 
 #[cfg(test)]
@@ -640,20 +644,27 @@ mod tests {
     use super::*;
     use crate::test_environment::{Environment, fixture_dir};
 
-    const KEY_A: [u8; 32] = [
-        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
-        25, 26, 27, 28, 29, 30, 31,
-    ];
-    const FINGERPRINT_A: &str = "SHA256:ZkAslGjFiUHdGf/WUL8rQvkib4PTvQatUV0OUQSncCA";
-    const KNOWN_HOSTS_KEY_A: &str =
-        "AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f";
-    const KEY_B: [u8; 32] = [
-        255, 254, 253, 252, 251, 250, 249, 248, 247, 246, 245, 244, 243, 242, 241, 240, 239, 238,
-        237, 236, 235, 234, 233, 232, 231, 230, 229, 228, 227, 226, 225, 224,
-    ];
-    const FINGERPRINT_B: &str = "SHA256:LIHRKjP8oeafKrX0BHkvTYI/ZcB3tRHZHr9uyEhysws";
-    const KNOWN_HOSTS_KEY_B: &str =
-        "AAAAC3NzaC1lZDI1NTE5AAAAIP/+/fz7+vn49/b19PPy8fDv7u3s6+rp6Ofm5eTj4uHg";
+    /// A fixed uncompressed point: `04`, then 96 bytes counting from `first`
+    /// by `step`. The gate checks the blob's form, not that it is on the curve.
+    const fn point(first: u8, step: u8) -> [u8; NISTP384_POINT_LEN] {
+        let mut point = [0; NISTP384_POINT_LEN];
+        point[0] = UNCOMPRESSED_POINT;
+        let mut value = first;
+        let mut index = 1;
+        while index < NISTP384_POINT_LEN {
+            point[index] = value;
+            value = value.wrapping_add(step);
+            index += 1;
+        }
+        point
+    }
+
+    const KEY_A: [u8; NISTP384_POINT_LEN] = point(0, 1);
+    const FINGERPRINT_A: &str = "SHA256:cnWsuIthtt3sAGtERoV7Dy8a4vmSmQE1/bTaZMY9wak";
+    const KNOWN_HOSTS_KEY_A: &str = "AAAAE2VjZHNhLXNoYTItbmlzdHAzODQAAAAIbmlzdHAzODQAAABhBAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4fICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj9AQUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVpbXF1eXw==";
+    const KEY_B: [u8; NISTP384_POINT_LEN] = point(255, 255);
+    const FINGERPRINT_B: &str = "SHA256:d3YamUkSqqBK16QuPH3sxelF7K0m0et7gv3t30PE1G0";
+    const KNOWN_HOSTS_KEY_B: &str = "AAAAE2VjZHNhLXNoYTItbmlzdHAzODQAAAAIbmlzdHAzODQAAABhBP/+/fz7+vn49/b19PPy8fDv7u3s6+rp6Ofm5eTj4uHg397d3Nva2djX1tXU09LR0M/OzczLysnIx8bFxMPCwcC/vr28u7q5uLe2tbSzsrGwr66trKuqqainpqWko6KhoA==";
 
     const TARGET: SandboxSshTarget<'static> = SandboxSshTarget {
         gateway: "prod",
@@ -661,9 +672,9 @@ mod tests {
         sandbox: "my-sb",
     };
 
-    fn ed25519_blob(key: [u8; 32]) -> Vec<u8> {
+    fn nistp384_blob(key: [u8; NISTP384_POINT_LEN]) -> Vec<u8> {
         let mut blob = Vec::new();
-        for field in [HOST_KEY_ALGORITHM.as_bytes(), &key] {
+        for field in [HOST_KEY_ALGORITHM.as_bytes(), b"nistp384", &key] {
             blob.extend_from_slice(&u32::try_from(field.len()).unwrap().to_be_bytes());
             blob.extend_from_slice(field);
         }
@@ -679,7 +690,7 @@ mod tests {
     }
 
     fn pin_file(key: &str) -> String {
-        format!("{PIN_HEADER}openshell-my-sb.default ssh-ed25519 {key}\n")
+        format!("{PIN_HEADER}openshell-my-sb.default {HOST_KEY_ALGORITHM} {key}\n")
     }
 
     fn with_config_dir(assertions: impl FnOnce(&Path)) {
@@ -730,7 +741,7 @@ mod tests {
     }
 
     fn kex_reply(message: u8, host_key: &[u8]) -> Vec<u8> {
-        let signature = [string(b"ssh-ed25519"), string(&[0x5a; 64])].concat();
+        let signature = [string(HOST_KEY_ALGORITHM.as_bytes()), string(&[0x5a; 104])].concat();
         packet(
             &[
                 vec![message],
@@ -747,18 +758,18 @@ mod tests {
     }
 
     /// What the server sends before its reply, the reply, and what follows it.
-    fn curve25519_exchange(host_key: [u8; 32]) -> [Vec<u8>; 3] {
+    fn hybrid_exchange(host_key: [u8; NISTP384_POINT_LEN]) -> [Vec<u8>; 3] {
         [
             [BANNER, &kexinit()].concat(),
-            kex_reply(31, &ed25519_blob(host_key)),
+            kex_reply(31, &nistp384_blob(host_key)),
             [newkeys(), ENCRYPTED.to_vec()].concat(),
         ]
     }
 
-    fn group_exchange(host_key: [u8; 32]) -> [Vec<u8>; 3] {
+    fn group_exchange(host_key: [u8; NISTP384_POINT_LEN]) -> [Vec<u8>; 3] {
         [
             [BANNER, &kexinit(), &group()].concat(),
-            kex_reply(33, &ed25519_blob(host_key)),
+            kex_reply(33, &nistp384_blob(host_key)),
             [newkeys(), ENCRYPTED.to_vec()].concat(),
         ]
     }
@@ -795,7 +806,7 @@ mod tests {
 
     #[test]
     fn fingerprint_of_blob_matches_fixed_vector() {
-        let computed = HostKeyFingerprint::of_blob(&ed25519_blob(KEY_A)).unwrap();
+        let computed = HostKeyFingerprint::of_blob(&nistp384_blob(KEY_A)).unwrap();
         assert_eq!(computed.to_string(), FINGERPRINT_A);
         assert_eq!(fingerprint(FINGERPRINT_A), computed);
         assert_ne!(fingerprint(FINGERPRINT_B), computed);
@@ -946,7 +957,7 @@ mod tests {
 
         for pin in [shared.path().join("pin"), shared.path().join("new/pin")] {
             let pin = KnownHostsPin::at(pin, "my-sb", "default").unwrap();
-            pin.store(&ed25519_blob(KEY_A)).unwrap();
+            pin.store(&nistp384_blob(KEY_A)).unwrap();
             assert_eq!(mode(pin.path()), 0o600);
         }
         assert_eq!(mode(&shared.path().join("new")), 0o700);
@@ -956,18 +967,21 @@ mod tests {
     #[test]
     fn pin_drops_anything_that_is_not_exactly_one_matching_key() {
         let matching = pin_file(KNOWN_HOSTS_KEY_A);
-        let other_line = format!("openshell-my-sb.default ssh-ed25519 {KNOWN_HOSTS_KEY_B}\n");
+        let other_line =
+            format!("openshell-my-sb.default {HOST_KEY_ALGORITHM} {KNOWN_HOSTS_KEY_B}\n");
         for content in [
             String::new(),
             "not a known_hosts file".to_string(),
             format!("{matching}{other_line}"),
             format!("{PIN_HEADER}{other_line}{}", &matching[PIN_HEADER.len()..]),
-            format!("{PIN_HEADER}* ssh-ed25519 {KNOWN_HOSTS_KEY_A}\n"),
-            format!("{PIN_HEADER}openshell-other.default ssh-ed25519 {KNOWN_HOSTS_KEY_A}\n"),
+            format!("{PIN_HEADER}* {HOST_KEY_ALGORITHM} {KNOWN_HOSTS_KEY_A}\n"),
             format!(
-                "{PIN_HEADER}@cert-authority openshell-my-sb.default ssh-ed25519 {KNOWN_HOSTS_KEY_A}\n"
+                "{PIN_HEADER}openshell-other.default {HOST_KEY_ALGORITHM} {KNOWN_HOSTS_KEY_A}\n"
             ),
-            format!("{PIN_HEADER}openshell-my-sb.default ssh-ed25519 not-base64\n"),
+            format!(
+                "{PIN_HEADER}@cert-authority openshell-my-sb.default {HOST_KEY_ALGORITHM} {KNOWN_HOSTS_KEY_A}\n"
+            ),
+            format!("{PIN_HEADER}openshell-my-sb.default {HOST_KEY_ALGORITHM} not-base64\n"),
             matching[PIN_HEADER.len()..].to_string(),
             matching.trim_end().to_string(),
         ] {
@@ -1016,7 +1030,7 @@ mod tests {
                 (KEY_B, PIN_HEADER.to_string()),
                 (KEY_A, pin_file(KNOWN_HOSTS_KEY_A)),
             ] {
-                pin.store(&ed25519_blob(stored)).unwrap();
+                pin.store(&nistp384_blob(stored)).unwrap();
 
                 let check = HostKeyCheck::for_target(FINGERPRINT_A, &TARGET).unwrap();
 
@@ -1036,7 +1050,7 @@ mod tests {
         let by_default = Environment::new().remove(REQUIRE_HOST_KEY_ENV);
         with_config_dir_in(by_default, |config_dir| {
             let pin = pin_in(config_dir);
-            pin.store(&ed25519_blob(KEY_A)).unwrap();
+            pin.store(&nistp384_blob(KEY_A)).unwrap();
 
             let refusal = HostKeyCheck::for_target("", &TARGET).unwrap_err();
 
@@ -1049,7 +1063,7 @@ mod tests {
         let allowed = Environment::new().set(REQUIRE_HOST_KEY_ENV, "0");
         with_config_dir_in(allowed, |config_dir| {
             let pin = pin_in(config_dir);
-            pin.store(&ed25519_blob(KEY_A)).unwrap();
+            pin.store(&nistp384_blob(KEY_A)).unwrap();
 
             let check = HostKeyCheck::for_target("", &TARGET).unwrap();
 
@@ -1078,7 +1092,7 @@ mod tests {
 
         let config_dir = tempfile::tempdir().unwrap();
         let pin = pin_in(config_dir.path());
-        let stream = curve25519_exchange(KEY_A).concat();
+        let stream = hybrid_exchange(KEY_A).concat();
         let stop = AtomicBool::new(false);
         pin.forget_unless(None).unwrap();
 
@@ -1131,12 +1145,12 @@ mod tests {
 
     #[test]
     fn gate_relays_an_exchange_unchanged_and_pins_its_key() {
-        let curve = curve25519_exchange(KEY_A).concat();
+        let curve = hybrid_exchange(KEY_A).concat();
         let gex = group_exchange(KEY_A).concat();
-        let other = curve25519_exchange(KEY_B).concat();
+        let other = hybrid_exchange(KEY_B).concat();
         let greeted = [&b"Welcome\r\nnotice: maintenance at noon\n"[..], &curve].concat();
         for (name, expectation, stream, key) in [
-            ("curve25519", FINGERPRINT_A, &curve, KNOWN_HOSTS_KEY_A),
+            ("mlkem768x25519", FINGERPRINT_A, &curve, KNOWN_HOSTS_KEY_A),
             ("group exchange", FINGERPRINT_A, &gex, KNOWN_HOSTS_KEY_A),
             ("unverified", "unverified", &other, KNOWN_HOSTS_KEY_B),
             ("greeting", FINGERPRINT_A, &greeted, KNOWN_HOSTS_KEY_A),
@@ -1154,7 +1168,7 @@ mod tests {
 
     #[test]
     fn gate_holds_the_reply_until_its_key_is_pinned() {
-        let [before, reply, after] = curve25519_exchange(KEY_A);
+        let [before, reply, after] = hybrid_exchange(KEY_A);
         let (reply_head, reply_last_byte) = reply.split_at(reply.len() - 1);
         let config_dir = tempfile::tempdir().unwrap();
         let pin = pin_in(config_dir.path());
@@ -1174,7 +1188,7 @@ mod tests {
 
     #[test]
     fn gate_withholds_a_reply_carrying_another_key() {
-        for exchange in [curve25519_exchange(KEY_B), group_exchange(KEY_B)] {
+        for exchange in [hybrid_exchange(KEY_B), group_exchange(KEY_B)] {
             assert_refused(
                 "another key",
                 FINGERPRINT_A,
@@ -1194,18 +1208,42 @@ mod tests {
     }
 
     #[test]
-    fn gate_fails_when_new_keys_come_before_an_ed25519_host_key() {
+    fn gate_fails_when_new_keys_come_before_a_nistp384_host_key() {
         let rsa = [string(b"ssh-rsa"), string(&[1, 0, 1]), string(&[0x7f; 257])].concat();
-        let short = [string(b"ssh-ed25519"), string(&KEY_A[..31])].concat();
-        let truncated = ed25519_blob(KEY_A)[..50].to_vec();
-        let trailing = [ed25519_blob(KEY_A), vec![0]].concat();
+        let ed25519 = [string(b"ssh-ed25519"), string(&[0x11; 32])].concat();
+        let nistp256 = [
+            string(b"ecdsa-sha2-nistp256"),
+            string(b"nistp256"),
+            string(&KEY_A[..65]),
+        ]
+        .concat();
+        let short = [
+            string(HOST_KEY_ALGORITHM.as_bytes()),
+            string(b"nistp384"),
+            string(&KEY_A[..96]),
+        ]
+        .concat();
+        let mut compressed_point = KEY_A;
+        compressed_point[0] = 0x02;
+        let compressed = nistp384_blob(compressed_point);
+        let truncated = nistp384_blob(KEY_A)[..50].to_vec();
+        let trailing = [nistp384_blob(KEY_A), vec![0]].concat();
         let mut befores = vec![
             [BANNER, &kexinit()].concat(),
             [BANNER, &kexinit(), &group()].concat(),
         ];
         befores.extend(
-            [rsa, short, truncated, trailing, Vec::new()]
-                .map(|host_key| [BANNER, &kexinit(), &kex_reply(31, &host_key)].concat()),
+            [
+                rsa,
+                ed25519,
+                nistp256,
+                short,
+                compressed,
+                truncated,
+                trailing,
+                Vec::new(),
+            ]
+            .map(|host_key| [BANNER, &kexinit(), &kex_reply(31, &host_key)].concat()),
         );
         for before in befores {
             let stream = [before.as_slice(), &newkeys(), &ENCRYPTED].concat();
@@ -1222,7 +1260,7 @@ mod tests {
         }
     }
 
-    const NO_HOST_KEY: &str = "key exchange finished without an Ed25519 host key";
+    const NO_HOST_KEY: &str = "key exchange finished without an ECDSA P-384 host key";
     const OUT_OF_ORDER: &str = "packet outside the key exchange order";
 
     /// `ssh` discards a decoy, a packet it does not expect or was told to
@@ -1230,12 +1268,12 @@ mod tests {
     #[test]
     fn gate_rejects_a_packet_outside_the_key_exchange_order() {
         let ignore = packet(&[2, 0, 0, 0, 0]);
-        let reply = kex_reply(31, &ed25519_blob(KEY_A));
-        let other = kex_reply(31, &ed25519_blob(KEY_B));
+        let reply = kex_reply(31, &nistp384_blob(KEY_A));
+        let other = kex_reply(31, &nistp384_blob(KEY_B));
         let rsa = [string(b"ssh-rsa"), string(&[1, 0, 1]), string(&[0x7f; 257])].concat();
         let decoy_first = [reply.as_slice(), &kexinit(), &other].concat();
-        let reply_gex = kex_reply(33, &ed25519_blob(KEY_A));
-        let other_gex = kex_reply(33, &ed25519_blob(KEY_B));
+        let reply_gex = kex_reply(33, &nistp384_blob(KEY_A));
+        let other_gex = kex_reply(33, &nistp384_blob(KEY_B));
         let rsa_gex = kex_reply(33, &rsa);
         let wrong_guess = [&kexinit_ending(&[1, 0, 0, 0, 0])[..], &reply, &other].concat();
         let after_kexinit = [BANNER, &kexinit()].concat();
@@ -1260,7 +1298,7 @@ mod tests {
                 &reply_gex,
             ),
             ("plain reply after a group", &after_group, &reply),
-            ("non-Ed25519 group reply", &after_group, &rsa_gex),
+            ("non-P-384 group reply", &after_group, &rsa_gex),
             ("IGNORE before NEWKEYS", &after_reply, &ignore),
             ("second reply", &after_reply, &reply),
         ] {
@@ -1281,7 +1319,7 @@ mod tests {
 
     #[test]
     fn gate_stays_closed_after_a_refusal() {
-        let [before, reply, after] = curve25519_exchange(KEY_B);
+        let [before, reply, after] = hybrid_exchange(KEY_B);
         for refused in [
             [before.as_slice(), &reply].concat(),
             [BANNER, &kexinit_ending(&[1, 0, 0, 0, 0])].concat(),
@@ -1290,7 +1328,7 @@ mod tests {
             let mut gate = gate_in(config_dir.path(), FINGERPRINT_A);
             let first = gate.push(&refused).unwrap_err().to_string();
 
-            for later in [after.as_slice(), b"", &curve25519_exchange(KEY_A).concat()] {
+            for later in [after.as_slice(), b"", &hybrid_exchange(KEY_A).concat()] {
                 assert_eq!(gate.push(later).unwrap_err().to_string(), first);
             }
             assert_eq!(

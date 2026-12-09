@@ -43,22 +43,11 @@ pub fn load(config: &GatewayJwtConfig) -> openshell_core::Result<LaunchSigningAu
             config.kid_path.display()
         )));
     }
-    let extension = ExtensionJwtIssuer::from_pem(
-        &signing_pem,
-        &public_pem,
-        kid.clone(),
-        &config.gateway_id,
-        config.token_ttl(),
-    )
-    .map_err(|_| {
-        Error::config(
-            "invalid sandbox launch-signing bundle: expected Ed25519 private and public keys",
-        )
-    })?;
+    // The session authority reports specific field and pairing diagnostics.
     let sandbox_session = SandboxSessionJwtAuthority::from_pem(
         &signing_pem,
         &public_pem,
-        kid,
+        kid.clone(),
         &config.gateway_id,
         config.sandbox_token_ttl(),
     )
@@ -68,6 +57,18 @@ pub fn load(config: &GatewayJwtConfig) -> openshell_core::Result<LaunchSigningAu
         Error::config(format!("invalid sandbox launch-signing bundle: {error}"))
     })?;
 
+    let extension = ExtensionJwtIssuer::from_pem(
+        &signing_pem,
+        &public_pem,
+        kid,
+        &config.gateway_id,
+        config.token_ttl(),
+    )
+    .map_err(|_| {
+        Error::config(
+            "invalid sandbox launch-signing bundle: expected an ML-DSA-87 private key, its public key, and its RFC 7638 thumbprint as the key ID",
+        )
+    })?;
     // Parsing two keys does not establish that they are a pair. Sign and verify
     // a local probe so mismatched keys fail before a driver prepares an image.
     // The probe is never persisted or sent to a driver or supervisor.

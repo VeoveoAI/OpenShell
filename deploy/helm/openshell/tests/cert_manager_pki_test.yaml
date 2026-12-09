@@ -9,6 +9,34 @@ release:
   namespace: my-namespace
 
 tests:
+  - it: every key is ECDSA P-384 and the CA expires
+    template: templates/cert-manager-pki.yaml
+    set:
+      certManager.enabled: true
+    asserts:
+      - equal:
+          path: spec.privateKey
+          value:
+            algorithm: ECDSA
+            size: 384
+        documentIndex: 1
+      - equal:
+          path: spec.duration
+          value: 26280h
+        documentIndex: 1
+      - equal:
+          path: spec.renewBefore
+          value: 8760h
+        documentIndex: 1
+      - equal:
+          path: spec.privateKey.size
+          value: 384
+        documentIndex: 3
+      - equal:
+          path: spec.privateKey.size
+          value: 384
+        documentIndex: 4
+
   - it: defaults both server and client Certificates to the chart's own CA issuer
     template: templates/cert-manager-pki.yaml
     set:

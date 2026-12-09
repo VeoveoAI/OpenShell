@@ -155,7 +155,7 @@ impl Fixture {
         let mut config = russh::server::Config::default();
         config
             .keys
-            .push(russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&rand::random()).into());
+            .push(openshell_core::ssh_profile::generate_host_key(&mut rand_ssh::rng()).unwrap());
         let input = Arc::new(std::sync::Mutex::new(Vec::new()));
         let eof = Arc::new(AtomicBool::new(false));
         let release_output = Arc::new(tokio::sync::Notify::new());

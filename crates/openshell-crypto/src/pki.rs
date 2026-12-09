@@ -6,6 +6,19 @@
 mod issuer;
 pub use issuer::issuer_from_der;
 
+/// [`issuer_from_der`] for the first `CERTIFICATE` block of a PEM document.
+pub fn issuer_from_pem(
+    pem_text: &str,
+    key: KeyPair,
+) -> Result<rcgen::Issuer<'static, KeyPair>, rcgen::Error> {
+    let block = pem::parse_many(pem_text)
+        .map_err(|_| rcgen::Error::CouldNotParseCertificate)?
+        .into_iter()
+        .find(|block| block.tag() == "CERTIFICATE")
+        .ok_or(rcgen::Error::CouldNotParseCertificate)?;
+    issuer_from_der(block.contents(), key)
+}
+
 use std::sync::Arc;
 
 /// Backend-owned signing key.
@@ -97,9 +110,12 @@ impl KeyPair {
     }
 }
 
-/// Generate the existing default P-256 certificate key.
+/// The certificate key algorithm of the cryptography profile.
+pub static PROFILE_ALGORITHM: &rcgen::SignatureAlgorithm = &rcgen::PKCS_ECDSA_P384_SHA384;
+
+/// Generate the profile's P-384 certificate key.
 pub fn generate_keypair() -> Result<KeyPair, rcgen::Error> {
-    generate_keypair_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+    generate_keypair_for(PROFILE_ALGORITHM)
 }
 /// Generate a key through the selected backend.
 pub fn generate_keypair_for(
@@ -108,10 +124,6 @@ pub fn generate_keypair_for(
     crate::default_context()
         .backend()
         .generate_keypair(algorithm)
-}
-/// Generate the existing Ed25519 JWT key.
-pub fn generate_jwt_keypair() -> Result<KeyPair, rcgen::Error> {
-    generate_keypair_for(&rcgen::PKCS_ED25519)
 }
 /// Encoded certificate and public issuance parameters, with no private key.
 /// Parameters are retained because rcgen 0.14 separates certificates and issuers.
@@ -178,13 +190,126 @@ pub struct CertifiedKey {
     /// Backend-owned key used to sign it.
     pub key_pair: KeyPair,
 }
-/// Generate a default certificate and key, primarily for local fixtures.
+/// Generate a P-384 certificate and key with a leaf lifetime, for local fixtures.
 pub fn generate_simple_self_signed(
     names: impl Into<Vec<String>>,
 ) -> Result<CertifiedKey, rcgen::Error> {
     let key_pair = generate_keypair()?;
-    let cert = self_signed(rcgen::CertificateParams::new(names)?, &key_pair)?;
+    let mut params = rcgen::CertificateParams::new(names)?;
+    LEAF_LIFETIME.apply(&mut params);
+    let cert = self_signed(params, &key_pair)?;
     Ok(CertifiedKey { cert, key_pair })
+}
+
+/// How long a certificate is valid and when its issuer renews it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Lifetime {
+    /// From issuance to `notAfter`.
+    pub validity: std::time::Duration,
+    /// Renew once less than this remains before `notAfter`.
+    pub renew_before: std::time::Duration,
+}
+
+/// Tolerance for clock skew between an issuer and its relying parties, such
+/// as a sandbox VM whose clock trails the host that issued its certificates.
+pub const BACKDATE: std::time::Duration = std::time::Duration::from_hours(1);
+
+/// A certificate authority `OpenShell` runs: three years, renewed with a year left.
+pub const CA_LIFETIME: Lifetime = Lifetime {
+    validity: std::time::Duration::from_hours(3 * 365 * 24),
+    renew_before: std::time::Duration::from_hours(365 * 24),
+};
+
+/// A server or client certificate such a CA issues: one year, renewed with 30
+/// days left. This matches the Helm chart's cert-manager defaults.
+pub const LEAF_LIFETIME: Lifetime = Lifetime {
+    validity: std::time::Duration::from_hours(365 * 24),
+    renew_before: std::time::Duration::from_hours(30 * 24),
+};
+
+impl Lifetime {
+    /// Set `notBefore` slightly before now and `notAfter` one validity later.
+    pub fn apply(&self, params: &mut rcgen::CertificateParams) {
+        self.apply_at(params, std::time::SystemTime::now());
+    }
+
+    /// [`Self::apply`] at an explicit issuance time.
+    pub fn apply_at(&self, params: &mut rcgen::CertificateParams, now: std::time::SystemTime) {
+        let now = time::OffsetDateTime::from(now);
+        params.not_before = now - BACKDATE;
+        params.not_after = now + self.validity;
+    }
+
+    /// Whether a certificate is expired, not yet valid, or within its renewal
+    /// window at `now`.
+    #[must_use]
+    pub fn renewal_due(&self, certificate: &CertificateInfo, now: std::time::SystemTime) -> bool {
+        now < certificate.not_before || now + self.renew_before >= certificate.not_after
+    }
+}
+
+/// Public facts read from a certificate without verifying it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CertificateInfo {
+    pub not_before: std::time::SystemTime,
+    pub not_after: std::time::SystemTime,
+    /// The subject key is an EC P-384 key, the profile's certificate key.
+    pub profile_key: bool,
+    /// The certificate is signed with ECDSA P-384 SHA-384.
+    pub profile_signature: bool,
+}
+
+impl CertificateInfo {
+    /// Both the key and the signature follow the profile.
+    #[must_use]
+    pub fn follows_profile(&self) -> bool {
+        self.profile_key && self.profile_signature
+    }
+}
+
+/// Read a DER certificate's validity and algorithms. Parsing does not establish trust.
+pub fn inspect(der: &[u8]) -> Result<CertificateInfo, rcgen::Error> {
+    use x509_parser::oid_registry::{
+        OID_KEY_TYPE_EC_PUBLIC_KEY, OID_NIST_EC_P384, OID_SIG_ECDSA_WITH_SHA384,
+    };
+    let invalid = || rcgen::Error::CouldNotParseCertificate;
+    let (rest, cert) = x509_parser::parse_x509_certificate(der).map_err(|_| invalid())?;
+    if !rest.is_empty() {
+        return Err(invalid());
+    }
+    let spki = cert.public_key();
+    let curve = spki
+        .algorithm
+        .parameters
+        .as_ref()
+        .and_then(|parameters| parameters.as_oid().ok());
+    let time = |value: &x509_parser::time::ASN1Time| {
+        let seconds = value.timestamp();
+        let offset = std::time::Duration::from_secs(seconds.unsigned_abs());
+        if seconds >= 0 {
+            std::time::UNIX_EPOCH.checked_add(offset)
+        } else {
+            std::time::UNIX_EPOCH.checked_sub(offset)
+        }
+        .ok_or_else(invalid)
+    };
+    Ok(CertificateInfo {
+        not_before: time(&cert.validity().not_before)?,
+        not_after: time(&cert.validity().not_after)?,
+        profile_key: spki.algorithm.algorithm == OID_KEY_TYPE_EC_PUBLIC_KEY
+            && curve.as_ref() == Some(&OID_NIST_EC_P384),
+        profile_signature: cert.signature_algorithm.algorithm == OID_SIG_ECDSA_WITH_SHA384,
+    })
+}
+
+/// Read the first certificate of a PEM bundle; see [`inspect`].
+pub fn inspect_pem(pem_text: &str) -> Result<CertificateInfo, rcgen::Error> {
+    let block = pem::parse_many(pem_text)
+        .map_err(|_| rcgen::Error::CouldNotParseCertificate)?
+        .into_iter()
+        .find(|block| block.tag() == "CERTIFICATE")
+        .ok_or(rcgen::Error::CouldNotParseCertificate)?;
+    inspect(block.contents())
 }
 
 // Preserve rcgen's default serial and key-ID derivation while routing hashing

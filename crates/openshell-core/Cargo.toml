@@ -36,8 +36,8 @@ uuid = { workspace = true }
 ipnet = "2"
 rustls = { workspace = true }
 base64 = { workspace = true }
-jsonwebtoken = { workspace = true, optional = true }
 zeroize = { workspace = true, optional = true }
+russh = { version = "0.65.2", optional = true }
 jiff = { workspace = true, optional = true }
 reqwest = { workspace = true, features = ["blocking", "rustls-tls-native-roots-no-provider"], optional = true }
 tar = { version = "0.4", optional = true }
@@ -59,8 +59,10 @@ driver-extraction = ["dep:tar", "dep:tempfile"]
 telemetry = ["dep:reqwest", "dep:jiff", "reqwest?/blocking"]
 ## OAuth2 token request helpers used by supervisor and gateway.
 oauth = ["dep:reqwest"]
-## Strict Ed25519 JWT issuance and verification for authenticated sandbox sessions.
-jwt = ["dep:jsonwebtoken", "dep:zeroize"]
+## Strict ML-DSA-87 JWT issuance and verification for authenticated sandbox sessions.
+jwt = ["dep:zeroize"]
+## `russh` configuration and host keys for the sandbox SSH profile.
+ssh = ["dep:russh"]
 ## Conversions to `openshell-otel` types.
 otel = ["dep:openshell-otel"]
 ## Command-line flags shared by compute drivers.
@@ -74,6 +76,7 @@ protoc-bin-vendored = { workspace = true }
 
 [dev-dependencies]
 h2 = "0.4"
+rand-ssh = { package = "rand", version = "0.10" }
 rcgen = { workspace = true }
 tempfile = "3"
 tracing-subscriber = { workspace = true }

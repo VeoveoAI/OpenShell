@@ -578,7 +578,6 @@ mod tests {
         SessionTokenProfile, SessionVerificationKey, SupervisorTakeover,
     };
     use openshell_core::sandbox_generation::SandboxGenerationId;
-    use rcgen::PKCS_ED25519;
 
     use super::*;
 
@@ -603,13 +602,13 @@ mod tests {
         }
 
         fn launched_at(launch_epoch: u64) -> Self {
-            let key =
-                openshell_crypto::pki::generate_keypair_for(&PKCS_ED25519).expect("generate key");
-            let public_key_pem = key.public_key_pem().into_bytes();
+            let (key, pkcs8) = openshell_crypto::jws::SigningKey::generate().expect("generate key");
+            let key_id = key.key_id().to_string();
+            let public_key_pem = key.verifying_key().unwrap().spki_pem().into_bytes();
             let clock: Arc<dyn JwtClock> = Arc::new(FixedClock);
-            let issuer = SessionJwtIssuer::from_ed25519_pem(
-                key.serialize_pem().unwrap().as_bytes(),
-                "current",
+            let issuer = SessionJwtIssuer::from_pkcs8_pem(
+                openshell_crypto::jws::pkcs8_pem(&pkcs8).as_bytes(),
+                key_id.clone(),
                 "test",
                 Some(DEFAULT_SESSION_TOKEN_TTL),
                 clock.clone(),
@@ -619,7 +618,7 @@ mod tests {
                 "test",
                 SessionTokenProfile::Sandbox,
                 [SessionVerificationKey {
-                    key_id: "current".to_string(),
+                    key_id,
                     public_key_pem,
                 }],
                 clock,

@@ -96,6 +96,9 @@ pub async fn build_channel(config: &ClientConfig) -> Result<Channel> {
             "gateway URL must start with http:// or https://: {gateway}"
         )));
     }
+    // tonic builds its TLS configuration from the process default provider,
+    // and falls back to a provider outside the profile when none is installed.
+    openshell_crypto::tls::ensure_default_provider();
 
     // Branch 2 — Cloudflare Access edge JWT: tunnel proxy + plaintext-to-local.
     if let Some(AuthConfig::EdgeJwt(token)) = &config.auth {

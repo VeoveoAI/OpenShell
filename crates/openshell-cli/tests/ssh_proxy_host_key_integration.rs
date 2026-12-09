@@ -16,8 +16,7 @@ use openshell_core::proto::{
 };
 use openshell_core::ssh_host_key::REQUIRE_HOST_KEY_ENV;
 use prost::Message;
-use russh::keys::ssh_key::private::Ed25519Keypair;
-use russh::keys::{HashAlg, PrivateKey};
+use russh::keys::{Algorithm, EcdsaCurve, HashAlg, PrivateKey};
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::Path;
@@ -36,8 +35,17 @@ const PIN_HEADER: &str =
 type GrpcFrames = tokio::sync::mpsc::Sender<Result<Frame<Bytes>, Infallible>>;
 type GrpcBody = StreamBody<ReceiverStream<Result<Frame<Bytes>, Infallible>>>;
 
+/// The same seed gives the same ECDSA P-384 key, the only host key type.
 fn host_key(seed: u8) -> PrivateKey {
-    PrivateKey::from(Ed25519Keypair::from_seed(&[seed; 32]))
+    use rand_ssh::SeedableRng as _;
+    let mut rng = rand_ssh::rngs::StdRng::seed_from_u64(seed.into());
+    PrivateKey::random(
+        &mut rng,
+        Algorithm::Ecdsa {
+            curve: EcdsaCurve::NistP384,
+        },
+    )
+    .unwrap()
 }
 
 fn fingerprint(key: &PrivateKey) -> String {
@@ -502,7 +510,9 @@ mod openssh {
         key: &PrivateKey,
         direct: bool,
     ) -> SocketAddr {
-        // The supervisor's server also keeps the default algorithms.
+        // The supervisor's server negotiates only the sandbox SSH profile,
+        // which needs OpenSSH 9.9; this one keeps russh's defaults so the test
+        // exercises host-key pinning with any `ssh` the host has.
         let config = Arc::new(russh::server::Config {
             keys: vec![key.clone()],
             ..Default::default()

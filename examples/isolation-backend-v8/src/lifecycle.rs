@@ -662,10 +662,9 @@ pub async fn serve(state_dir: PathBuf) -> Result<()> {
             .next()
             .transpose()?
             .ok_or_else(|| anyhow::anyhow!("missing TLS key"))?;
-        let mut tls =
-            rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-                .with_no_client_auth()
-                .with_single_cert(certs, key)?;
+        let mut tls = openshell_crypto::tls::try_server_builder()?
+            .with_no_client_auth()
+            .with_single_cert(certs, key)?;
         tls.alpn_protocols = vec![b"h2".to_vec()];
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
         let runtime = Runtime::new(launch)?;

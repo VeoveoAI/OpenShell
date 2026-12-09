@@ -5,12 +5,11 @@
 
 mod common;
 
-use common::{handshake, init_openssl};
+use common::init_openssl;
 #[cfg(feature = "aws-lc")]
 use openshell_crypto::CryptoContext;
 use openshell_crypto::OpenSsl;
-use openshell_crypto::{CryptoBackend, CryptoError, ProtocolBackend, aead, jwt, pki, tls};
-use std::io::{Read, Write};
+use openshell_crypto::{CryptoBackend, CryptoError, ProtocolBackend, aead, jwt, pki};
 
 #[test]
 fn primitives_and_posture() {
@@ -350,42 +349,6 @@ fn jwt_algorithms_and_claims_validation() {
             &ErrorKind::ExpiredSignature
         );
     }
-}
-
-#[test]
-fn tls13_handshake_and_application_data() {
-    init_openssl();
-    let pki::CertifiedKey { cert, key_pair } =
-        pki::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-    let mut roots = rustls::RootCertStore::empty();
-    roots.add(cert.der().clone()).unwrap();
-    let client = tls::client_builder_with_protocol_versions(&[&rustls::version::TLS13])
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    let server = tls::server_builder_with_protocol_versions(&[&rustls::version::TLS13])
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![cert.der().clone()],
-            rustls::pki_types::PrivatePkcs8KeyDer::from(key_pair.serialize_der().unwrap()).into(),
-        )
-        .unwrap();
-    let (mut client, mut server) = handshake(client, server, "localhost").unwrap();
-    assert_eq!(
-        client.protocol_version(),
-        Some(rustls::ProtocolVersion::TLSv1_3)
-    );
-    assert_eq!(
-        client.negotiated_cipher_suite().unwrap().suite(),
-        rustls::CipherSuite::TLS13_AES_256_GCM_SHA384
-    );
-    client.writer().write_all(b"openssl transport").unwrap();
-    let mut wire = Vec::new();
-    client.write_tls(&mut wire).unwrap();
-    server.read_tls(&mut wire.as_slice()).unwrap();
-    server.process_new_packets().unwrap();
-    let mut received = [0; 17];
-    server.reader().read_exact(&mut received).unwrap();
-    assert_eq!(&received, b"openssl transport");
 }
 
 #[test]

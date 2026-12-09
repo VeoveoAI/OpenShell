@@ -7,6 +7,12 @@
 //! Generates an ephemeral CA at startup, injects it into the sandbox's trust
 //! store, terminates TLS from the client (presenting dynamic certs per hostname),
 //! inspects the plaintext HTTP, then re-encrypts to upstream using real root CAs.
+//!
+//! The CA and every leaf are P-384. The CA lasts
+//! [`openshell_crypto::pki::CA_LIFETIME`]; a durable CA that is not P-384 or
+//! is outside its validity is refused. Leaves last
+//! [`openshell_crypto::pki::LEAF_LIFETIME`] and are reissued from the cache
+//! once they enter their renewal window.
 
 use miette::{IntoDiagnostic, Result, WrapErr, miette};
 use openshell_crypto::pki::KeyPair;
@@ -44,6 +50,7 @@ impl SandboxCa {
         let ca_key = openshell_crypto::pki::generate_keypair().into_diagnostic()?;
 
         let mut params = CertificateParams::default();
+        openshell_crypto::pki::CA_LIFETIME.apply(&mut params);
         params.is_ca = IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
         params
             .distinguished_name
@@ -121,6 +128,20 @@ impl SandboxCa {
             .wrap_err("parse proxy CA private key")?
             .ok_or_else(|| miette!("proxy CA private key file contains no private key"))?;
         let ca_der = certificates[0].clone();
+        let info = openshell_crypto::pki::inspect(&ca_der)
+            .into_diagnostic()
+            .wrap_err("parse proxy CA certificate")?;
+        if !info.follows_profile() {
+            return Err(miette!(
+                "proxy CA must be a P-384 certificate signed with ECDSA-SHA384"
+            ));
+        }
+        let now = std::time::SystemTime::now();
+        if now < info.not_before || now >= info.not_after {
+            return Err(miette!(
+                "proxy CA certificate is outside its validity period"
+            ));
+        }
         openshell_crypto::tls::try_server_builder()
             .into_diagnostic()
             .wrap_err("configure proxy CA TLS validation")?
@@ -144,6 +165,8 @@ impl SandboxCa {
 struct CertifiedLeaf {
     cert_chain: Vec<CertificateDer<'static>>,
     private_key: PrivateKeyDer<'static>,
+    /// When the leaf enters its renewal window and must be reissued.
+    renew_at: std::time::SystemTime,
 }
 
 /// Cache of per-hostname leaf certificates signed by the sandbox CA.
@@ -168,7 +191,9 @@ impl CertCache {
             .lock()
             .map_err(|_| miette::miette!("cert cache lock poisoned"))?;
 
-        if let Some(leaf) = cache.get(hostname) {
+        if let Some(leaf) = cache.get(hostname)
+            && std::time::SystemTime::now() < leaf.renew_at
+        {
             return Ok(Arc::clone(leaf));
         }
 
@@ -186,7 +211,10 @@ impl CertCache {
     fn generate_leaf(&self, hostname: &str) -> Result<CertifiedLeaf> {
         let leaf_key = openshell_crypto::pki::generate_keypair().into_diagnostic()?;
 
+        let lifetime = openshell_crypto::pki::LEAF_LIFETIME;
+        let now = std::time::SystemTime::now();
         let mut params = CertificateParams::new(vec![hostname.to_string()]).into_diagnostic()?;
+        lifetime.apply_at(&mut params, now);
         params.distinguished_name.push(DnType::CommonName, hostname);
         params.use_authority_key_identifier_extension = true;
 
@@ -201,6 +229,7 @@ impl CertCache {
         Ok(CertifiedLeaf {
             cert_chain: vec![leaf_der, ca_der],
             private_key: key_der,
+            renew_at: now + lifetime.validity.saturating_sub(lifetime.renew_before),
         })
     }
 }
@@ -325,6 +354,21 @@ pub(crate) struct NegotiatedHttpTls<C, U> {
     pub(crate) upstream: tokio_rustls::client::TlsStream<U>,
     /// Both legs speak HTTP/2; otherwise both speak HTTP/1.1.
     pub(crate) http2: bool,
+}
+
+impl<C, U> NegotiatedHttpTls<C, U> {
+    /// What the sandbox client leg and the upstream leg negotiated.
+    pub(crate) fn legs(
+        &self,
+    ) -> (
+        Option<openshell_crypto::tls::Negotiated>,
+        Option<openshell_crypto::tls::Negotiated>,
+    ) {
+        (
+            openshell_crypto::tls::negotiated(self.client.get_ref().1),
+            openshell_crypto::tls::negotiated(self.upstream.get_ref().1),
+        )
+    }
 }
 
 /// Terminate the sandbox client's TLS and establish the upstream TLS with one
@@ -953,6 +997,13 @@ mod tests {
         upstream_config: Arc<ClientConfig>,
         client_config: Arc<ClientConfig>,
         upstream_cache: CertCache,
+        /// What the client and upstream legs of the last tunnel negotiated.
+        last_legs: Mutex<
+            Option<(
+                Option<openshell_crypto::tls::Negotiated>,
+                Option<openshell_crypto::tls::Negotiated>,
+            )>,
+        >,
     }
 
     impl AlpnFixture {
@@ -981,6 +1032,7 @@ mod tests {
                 upstream_config,
                 client_config: Arc::new(client_config),
                 upstream_cache: CertCache::new(upstream_ca),
+                last_legs: Mutex::new(None),
             }
         }
 
@@ -1038,6 +1090,7 @@ mod tests {
                 Err(HttpTlsError::Client(error)) => return Err(format!("client: {error}")),
                 Err(HttpTlsError::Upstream(error)) => return Err(format!("upstream: {error}")),
             };
+            *self.last_legs.lock().unwrap() = Some(negotiated.legs());
             let upstream_alpn = upstream_task.await.unwrap().map_err(|e| e.to_string())?;
             let client = client_task.await.unwrap().map_err(|e| e.to_string())?;
             let client_alpn = client.get_ref().1.alpn_protocol().map(<[u8]>::to_vec);
@@ -1051,6 +1104,21 @@ mod tests {
                 upstream_alpn
             );
             Ok((client_alpn, upstream_alpn, negotiated.http2))
+        }
+    }
+
+    #[tokio::test]
+    async fn both_legs_report_the_negotiated_profile() {
+        let fixture = AlpnFixture::new();
+        fixture
+            .negotiate("api.example.test", &[b"http/1.1"], &[b"http/1.1"], false)
+            .await
+            .expect("tunnel");
+        let (client, upstream) = fixture.last_legs.lock().unwrap().take().unwrap();
+        for leg in [client.unwrap(), upstream.unwrap()] {
+            assert_eq!(leg.version, "1.3");
+            assert_eq!(leg.group.as_deref(), Some("MLKEM1024"));
+            assert_eq!(leg.cipher.as_deref(), Some("TLS_AES_256_GCM_SHA384"));
         }
     }
 
@@ -1299,5 +1367,77 @@ mod tests {
             .is_err()
         );
         assert!(SandboxCa::load_from_paths(Path::new("ca.pem"), Path::new("ca.key")).is_err());
+    }
+
+    fn legacy_ca(
+        algorithm: &'static rcgen::SignatureAlgorithm,
+        lifetime: Option<std::time::Duration>,
+    ) -> (String, String) {
+        let key = openshell_crypto::pki::generate_keypair_for(algorithm).unwrap();
+        let mut params = CertificateParams::default();
+        params.is_ca = IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        if let Some(age) = lifetime {
+            let issued = std::time::SystemTime::now() - age;
+            openshell_crypto::pki::CA_LIFETIME.apply_at(&mut params, issued);
+        }
+        let certificate = openshell_crypto::pki::self_signed(params, &key).unwrap();
+        (certificate.pem(), key.serialize_pem().unwrap())
+    }
+
+    #[test]
+    fn durable_ca_must_follow_the_profile_and_be_valid() {
+        let generated = SandboxCa::generate().unwrap();
+        let info = openshell_crypto::pki::inspect(&generated.ca_der).unwrap();
+        assert!(info.follows_profile());
+        assert_eq!(
+            info.not_after.duration_since(info.not_before).unwrap(),
+            openshell_crypto::pki::CA_LIFETIME.validity + openshell_crypto::pki::BACKDATE
+        );
+
+        for algorithm in [&rcgen::PKCS_ECDSA_P256_SHA256, &rcgen::PKCS_ED25519] {
+            let (certificate, key) = legacy_ca(algorithm, None);
+            let error = SandboxCa::from_pem(&certificate, &key)
+                .err()
+                .expect("a classical CA is refused");
+            assert!(error.to_string().contains("P-384"), "{error}");
+        }
+        let expired =
+            openshell_crypto::pki::CA_LIFETIME.validity + std::time::Duration::from_hours(24);
+        let (certificate, key) = legacy_ca(&rcgen::PKCS_ECDSA_P384_SHA384, Some(expired));
+        let error = SandboxCa::from_pem(&certificate, &key)
+            .err()
+            .expect("an expired CA is refused");
+        assert!(error.to_string().contains("validity"), "{error}");
+    }
+
+    #[test]
+    fn cached_leaves_are_p384_and_reissued_when_due() {
+        let cache = CertCache::new(SandboxCa::generate().unwrap());
+        let first = cache.get_or_generate("example.com").unwrap();
+        let info = openshell_crypto::pki::inspect(&first.cert_chain[0]).unwrap();
+        assert!(info.follows_profile());
+        assert_eq!(
+            info.not_after.duration_since(info.not_before).unwrap(),
+            openshell_crypto::pki::LEAF_LIFETIME.validity + openshell_crypto::pki::BACKDATE
+        );
+        assert!(Arc::ptr_eq(
+            &first,
+            &cache.get_or_generate("example.com").unwrap()
+        ));
+
+        // Age the cached leaf into its renewal window.
+        let mut due = CertifiedLeaf {
+            cert_chain: first.cert_chain.clone(),
+            private_key: first.private_key.clone_key(),
+            renew_at: std::time::SystemTime::now() - std::time::Duration::from_secs(1),
+        };
+        due.cert_chain.truncate(2);
+        cache
+            .cache
+            .lock()
+            .unwrap()
+            .insert("example.com".to_string(), Arc::new(due));
+        let renewed = cache.get_or_generate("example.com").unwrap();
+        assert_ne!(renewed.cert_chain[0], first.cert_chain[0]);
     }
 }

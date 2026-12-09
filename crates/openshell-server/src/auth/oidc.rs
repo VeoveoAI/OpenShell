@@ -15,9 +15,10 @@ use super::authenticator::{AuthRejection, Authentication, Authenticator, bearer_
 use super::identity::{Identity, IdentityProvider};
 use super::principal::{Principal, UserPrincipal};
 use async_trait::async_trait;
-use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode_header};
+use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use openshell_core::OidcConfig;
 use openshell_core::driver_utils::{BoundedReadError, read_regular_file_bounded};
+use openshell_crypto::jws;
 use openshell_crypto::jwt::decode;
 use reqwest::Client;
 use serde::Deserialize;
@@ -72,7 +73,7 @@ const OIDC_CA_BUNDLE_MAX_BYTES: u64 = 1024 * 1024;
 /// preventing a "thundering herd" when the TTL expires or a new `kid`
 /// is encountered under concurrent load.
 pub struct JwksCache {
-    keys: Arc<RwLock<HashMap<String, (DecodingKey, Algorithm)>>>,
+    keys: Arc<RwLock<HashMap<String, (OidcKey, OidcAlgorithm)>>>,
     jwks_uri: String,
     ttl: Duration,
     last_refresh: Arc<RwLock<Instant>>,
@@ -297,6 +298,9 @@ struct JwkKey {
     y: String,
     #[serde(default)]
     crv: String,
+    /// The raw public key of an RFC 9964 `AKP` (ML-DSA) key.
+    #[serde(rename = "pub", default)]
+    public: String,
     #[serde(default)]
     alg: Option<String>,
     #[serde(rename = "use", default)]
@@ -315,11 +319,49 @@ enum SkipReason {
     ParseError(String),
     AlgMismatch {
         declared: String,
-        derived: Algorithm,
+        derived: OidcAlgorithm,
     },
     UseEnc,
     UseNotSig,
     KeyOpsNotForVerify,
+}
+
+/// A signature algorithm accepted from an outside identity provider: RSA
+/// (`RS256`/`RS384`/`RS512`, `PS256`/`PS384`/`PS512`), `ES384`, and
+/// `ML-DSA-87`. `ES256`, `EdDSA`, and every `HS*` are refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OidcAlgorithm {
+    Jwt(Algorithm),
+    MlDsa87,
+}
+
+impl OidcAlgorithm {
+    fn parse(name: &str) -> Option<Self> {
+        if name == jws::ALGORITHM {
+            return Some(Self::MlDsa87);
+        }
+        Algorithm::from_str(name)
+            .ok()
+            .filter(|algorithm| is_rsa_algorithm(*algorithm) || *algorithm == Algorithm::ES384)
+            .map(Self::Jwt)
+    }
+}
+
+impl std::fmt::Display for OidcAlgorithm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Jwt(algorithm) => write!(f, "{algorithm:?}"),
+            Self::MlDsa87 => f.write_str(jws::ALGORITHM),
+        }
+    }
+}
+
+/// A cached verification key: classical keys verify through jsonwebtoken,
+/// ML-DSA-87 keys through `openshell_crypto::jws`.
+#[derive(Clone)]
+enum OidcKey {
+    Jwt(DecodingKey),
+    MlDsa87(jws::VerifyingKey),
 }
 
 /// The RSA signature algorithms `jsonwebtoken` supports. Used to decide
@@ -387,7 +429,7 @@ fn warn_skip(key: &JwkKey, reason: SkipReason) {
 
 /// Validate and decode a single JWK, returning its `kid`, decoding key, and
 /// pinned algorithm, or the reason it must be excluded from the cache.
-fn parse_jwk(key: &JwkKey) -> Result<(String, DecodingKey, Algorithm), SkipReason> {
+fn parse_jwk(key: &JwkKey) -> Result<(String, OidcKey, OidcAlgorithm), SkipReason> {
     // Must run before any early return below, not just before the
     // `DecodingKey::from_*` calls further down: a JWKS response whose keys
     // are all skipped by these checks would otherwise leave the process-wide
@@ -440,39 +482,46 @@ fn parse_jwk(key: &JwkKey) -> Result<(String, DecodingKey, Algorithm), SkipReaso
                 .and_then(|declared| Algorithm::from_str(declared).ok())
                 .filter(|declared| is_rsa_algorithm(*declared))
                 .unwrap_or(Algorithm::RS256);
-            (dk, algorithm)
+            (OidcKey::Jwt(dk), OidcAlgorithm::Jwt(algorithm))
         }
         "EC" => {
             if key.x.is_empty() || key.y.is_empty() || key.crv.is_empty() {
                 return Err(SkipReason::MissingComponents);
             }
-            let algorithm = match key.crv.as_str() {
-                "P-256" => Algorithm::ES256,
-                "P-384" => Algorithm::ES384,
-                _ => {
-                    return Err(SkipReason::UnsupportedKeyType {
-                        kty: key.kty.clone(),
-                        crv: Some(key.crv.clone()),
-                    });
-                }
-            };
-            let dk = DecodingKey::from_ec_components(&key.x, &key.y)
-                .map_err(|e| SkipReason::ParseError(e.to_string()))?;
-            (dk, algorithm)
-        }
-        "OKP" => {
-            if key.x.is_empty() || key.crv.is_empty() {
-                return Err(SkipReason::MissingComponents);
-            }
-            if key.crv != "Ed25519" {
+            // P-384 only: the profile refuses P-256 (`ES256`).
+            if key.crv != "P-384" {
                 return Err(SkipReason::UnsupportedKeyType {
                     kty: key.kty.clone(),
                     crv: Some(key.crv.clone()),
                 });
             }
-            let dk = DecodingKey::from_ed_components(&key.x)
+            let dk = DecodingKey::from_ec_components(&key.x, &key.y)
                 .map_err(|e| SkipReason::ParseError(e.to_string()))?;
-            (dk, Algorithm::EdDSA)
+            (OidcKey::Jwt(dk), OidcAlgorithm::Jwt(Algorithm::ES384))
+        }
+        "AKP" => {
+            if key.public.is_empty() {
+                return Err(SkipReason::MissingComponents);
+            }
+            // RFC 9964 binds an AKP key to its algorithm: `alg` is required.
+            if key.alg.as_deref() != Some(jws::ALGORITHM) {
+                return Err(SkipReason::UnsupportedKeyType {
+                    kty: key.kty.clone(),
+                    crv: key.alg.clone(),
+                });
+            }
+            // `openshell_crypto::jws` names a key by its RFC 7638 thumbprint
+            // and verifies only tokens whose `kid` is that thumbprint; an
+            // issuer key with another `kid` cannot be used and is skipped.
+            let verifying_key = jws::VerifyingKey::from_jwk(&jws::Jwk {
+                kty: key.kty.clone(),
+                alg: jws::ALGORITHM.to_string(),
+                public_key: key.public.clone(),
+                kid: Some(kid.to_string()),
+                key_use: None,
+            })
+            .map_err(|e| SkipReason::ParseError(e.to_string()))?;
+            (OidcKey::MlDsa87(verifying_key), OidcAlgorithm::MlDsa87)
         }
         other => {
             return Err(SkipReason::UnsupportedKeyType {
@@ -487,8 +536,8 @@ fn parse_jwk(key: &JwkKey) -> Result<(String, DecodingKey, Algorithm), SkipReaso
     };
 
     if let Some(ref declared) = key.alg {
-        match Algorithm::from_str(declared) {
-            Ok(parsed) if parsed == algorithm => {}
+        match OidcAlgorithm::parse(declared) {
+            Some(parsed) if parsed == algorithm => {}
             // Either the declared algorithm genuinely contradicts the
             // derived one, or it's an unrecognized string — in both cases
             // we can't be sure the key is safe to use, so skip it rather
@@ -503,6 +552,53 @@ fn parse_jwk(key: &JwkKey) -> Result<(String, DecodingKey, Algorithm), SkipReaso
     }
 
     Ok((kid.to_string(), decoding_key, algorithm))
+}
+
+/// Verify `token` with `key` and decode its claims under the same issuer,
+/// audience, required-claim, expiry, and leeway rules for every algorithm.
+fn decode_oidc_claims(
+    token: &str,
+    key: &OidcKey,
+    algorithm: OidcAlgorithm,
+    config: &OidcConfig,
+) -> Result<OidcClaims, AuthRejection> {
+    const REQUIRED: [&str; 4] = ["iss", "aud", "exp", "sub"];
+    match (key, algorithm) {
+        (OidcKey::Jwt(decoding_key), OidcAlgorithm::Jwt(algorithm)) => {
+            let mut validation = Validation::new(algorithm);
+            validation.set_issuer(&[&config.issuer]);
+            validation.set_audience(&[&config.audience]);
+            validation.set_required_spec_claims(&REQUIRED);
+            decode::<OidcClaims>(token, decoding_key, &validation)
+                .map(|data| data.claims)
+                .map_err(|e| {
+                    debug!(error = %e, "JWT validation failed");
+                    reject(
+                        decode_failure_reason(e.kind()),
+                        Status::unauthenticated(format!("invalid token: {e}")),
+                    )
+                })
+        }
+        (OidcKey::MlDsa87(verifying_key), OidcAlgorithm::MlDsa87) => {
+            let mut validation = jws::Validation::default();
+            validation.set_issuer(&[&config.issuer]);
+            validation.set_audience(&[&config.audience]);
+            validation.set_required_spec_claims(&REQUIRED);
+            verifying_key
+                .decode::<OidcClaims>(token, &validation)
+                .map_err(|e| {
+                    debug!(error = %e, "JWT validation failed");
+                    reject(
+                        jws_failure_reason(&e),
+                        Status::unauthenticated(format!("invalid token: {e}")),
+                    )
+                })
+        }
+        _ => Err(reject(
+            AuthFailureReason::InvalidCredential,
+            Status::unauthenticated("invalid token"),
+        )),
+    }
 }
 
 /// Claims extracted from a validated JWT.
@@ -835,8 +931,9 @@ impl JwksCache {
             )
         })?;
 
-        // Decode the header to find the key ID.
-        let header = decode_header(token).map_err(|e| {
+        // Decode the header to find the key ID without interpreting `alg`, so
+        // a token of a refused algorithm fails as an invalid credential below.
+        let header = jws::decode_header(token).map_err(|e| {
             debug!(error = %e, "Failed to decode JWT header");
             reject(
                 AuthFailureReason::MalformedCredential,
@@ -868,7 +965,7 @@ impl JwksCache {
 
         let (decoding_key, cached_algorithm) = keys_guard
             .get(&kid)
-            .map(|(dk, alg)| (dk.clone(), *alg))
+            .map(|(key, alg)| (key.clone(), *alg))
             .ok_or_else(|| {
                 debug!(kid = %kid, "JWT kid not found in JWKS");
                 reject(
@@ -878,10 +975,10 @@ impl JwksCache {
             })?;
         drop(keys_guard);
 
-        if header.alg != cached_algorithm {
+        if OidcAlgorithm::parse(&header.alg) != Some(cached_algorithm) {
             debug!(
-                header_alg = ?header.alg,
-                expected = ?cached_algorithm,
+                header_alg = %header.alg,
+                expected = %cached_algorithm,
                 "JWT algorithm mismatch for cached signing key"
             );
             return Err(reject(
@@ -890,20 +987,7 @@ impl JwksCache {
             ));
         }
 
-        let mut validation = Validation::new(cached_algorithm);
-        validation.set_issuer(&[&self.config.issuer]);
-        validation.set_audience(&[&self.config.audience]);
-        validation.set_required_spec_claims(&["iss", "aud", "exp", "sub"]);
-
-        let token_data = decode::<OidcClaims>(token, &decoding_key, &validation).map_err(|e| {
-            debug!(error = %e, "JWT validation failed");
-            reject(
-                decode_failure_reason(e.kind()),
-                Status::unauthenticated(format!("invalid token: {e}")),
-            )
-        })?;
-
-        let mut claims = token_data.claims;
+        let mut claims = decode_oidc_claims(token, &decoding_key, cached_algorithm, &self.config)?;
         claims.extract_roles(&self.config.roles_claim);
 
         let scopes = if self.config.scopes_claim.is_empty() {
@@ -924,6 +1008,21 @@ impl JwksCache {
 
 fn reject(reason: AuthFailureReason, status: Status) -> AuthRejection {
     AuthRejection::new(AuthMechanism::Oidc, reason, status)
+}
+
+fn jws_failure_reason(error: &jws::JwsError) -> AuthFailureReason {
+    use jws::JwsError;
+    match error {
+        JwsError::Expired => AuthFailureReason::ExpiredCredential,
+        JwsError::InvalidIssuer | JwsError::InvalidAudience => {
+            AuthFailureReason::AudienceOrIssuerMismatch
+        }
+        JwsError::Malformed
+        | JwsError::Claims
+        | JwsError::MissingClaim(_)
+        | JwsError::InvalidClaimFormat(_) => AuthFailureReason::MalformedCredential,
+        _ => AuthFailureReason::InvalidCredential,
+    }
 }
 
 fn decode_failure_reason(kind: &jsonwebtoken::errors::ErrorKind) -> AuthFailureReason {
@@ -2008,15 +2107,31 @@ mod tests {
             }
         }
 
-        fn token_with_header_alg(token: &str, algorithm: Algorithm) -> String {
+        fn ml_dsa_test_key() -> (jws::SigningKey, serde_json::Value) {
+            let (key, _) = jws::SigningKey::generate().unwrap();
+            let jwk = serde_json::to_value(key.verifying_key().unwrap().to_jwk()).unwrap();
+            (key, jwk)
+        }
+
+        fn sign_ml_dsa_token(key: &jws::SigningKey, issuer: &str, audience: &str) -> String {
+            key.sign(
+                Some("JWT"),
+                &serde_json::json!({
+                    "sub": "user-1",
+                    "iss": issuer,
+                    "aud": audience,
+                    "exp": now_secs() + 3600,
+                }),
+            )
+            .unwrap()
+        }
+
+        fn token_with_header_alg(token: &str, algorithm: &str) -> String {
             let mut parts: Vec<String> = token.split('.').map(str::to_string).collect();
             assert_eq!(parts.len(), 3);
             let header_bytes = URL_SAFE_NO_PAD.decode(&parts[0]).unwrap();
             let mut header: serde_json::Value = serde_json::from_slice(&header_bytes).unwrap();
-            header["alg"] = serde_json::json!(match algorithm {
-                Algorithm::HS256 => "HS256",
-                other => panic!("unsupported test algorithm {other:?}"),
-            });
+            header["alg"] = serde_json::json!(algorithm);
             parts[0] = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header).unwrap());
             parts.join(".")
         }
@@ -2080,27 +2195,122 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn validate_rsa_es256_es384_eddsa_tokens() {
+        async fn profile_algorithms_are_accepted_and_classical_curves_refused() {
             let rsa = rsa_test_key("rsa-key");
+            let ps384 = rsa_test_key_from(
+                "ps384-key",
+                RsaFixture::Secondary,
+                Some("PS384"),
+                Algorithm::PS384,
+            );
             let es256 = ec_test_key("es256-key", "P-256");
             let es384 = ec_test_key("es384-key", "P-384");
             let eddsa = ed25519_test_key("eddsa-key");
+            let (ml_dsa, ml_dsa_jwk) = ml_dsa_test_key();
             let jwks = serde_json::json!({
-                "keys": [rsa.jwk, es256.jwk, es384.jwk, eddsa.jwk]
+                "keys": [rsa.jwk, ps384.jwk, es256.jwk, es384.jwk, eddsa.jwk, ml_dsa_jwk]
             });
             let (cache, issuer, config, _server) = cache_from_jwks(jwks).await;
 
-            for (name, key) in [
-                ("rsa", &rsa),
-                ("es256", &es256),
-                ("es384", &es384),
-                ("eddsa", &eddsa),
-            ] {
+            for (name, key) in [("rsa", &rsa), ("ps384", &ps384), ("es384", &es384)] {
                 let token = sign_token(key, &issuer, &config.audience, "user-1");
                 let result = cache.validate_token(&token).await;
                 assert!(result.is_ok(), "validation failed for {name}: {result:?}");
                 assert_eq!(result.unwrap().subject, "user-1");
             }
+            let token = sign_ml_dsa_token(&ml_dsa, &issuer, &config.audience);
+            let identity = cache.validate_token(&token).await.expect("ML-DSA-87 token");
+            assert_eq!(identity.subject, "user-1");
+
+            // ES256 and EdDSA keys never enter the cache, so their tokens are
+            // refused as signed by an unknown key.
+            for (name, key) in [("es256", &es256), ("eddsa", &eddsa)] {
+                let token = sign_token(key, &issuer, &config.audience, "user-1");
+                let err = cache.validate_token(&token).await.unwrap_err();
+                assert_eq!(err.status.code(), tonic::Code::Unauthenticated, "{name}");
+                assert_eq!(err.reason, AuthFailureReason::InvalidCredential, "{name}");
+            }
+            for name in ["es256-key", "eddsa-key"] {
+                assert!(!cache.keys.read().await.contains_key(name), "{name}");
+            }
+        }
+
+        #[tokio::test]
+        async fn ml_dsa_87_tokens_keep_claim_validation_and_refuse_other_algorithms() {
+            let (ml_dsa, ml_dsa_jwk) = ml_dsa_test_key();
+            let jwks = serde_json::json!({ "keys": [ml_dsa_jwk] });
+            let (cache, issuer, config, _server) = cache_from_jwks(jwks).await;
+
+            let wrong_audience = sign_ml_dsa_token(&ml_dsa, &issuer, "other-audience");
+            let err = cache.validate_token(&wrong_audience).await.unwrap_err();
+            assert_eq!(err.reason, AuthFailureReason::AudienceOrIssuerMismatch);
+            let expired = ml_dsa
+                .sign(
+                    None,
+                    &serde_json::json!({
+                        "sub": "user-1",
+                        "iss": issuer,
+                        "aud": config.audience,
+                        "exp": now_secs() - 120,
+                    }),
+                )
+                .unwrap();
+            let err = cache.validate_token(&expired).await.unwrap_err();
+            assert_eq!(err.reason, AuthFailureReason::ExpiredCredential);
+            let no_subject = ml_dsa
+                .sign(
+                    None,
+                    &serde_json::json!({
+                        "iss": issuer,
+                        "aud": config.audience,
+                        "exp": now_secs() + 3600,
+                    }),
+                )
+                .unwrap();
+            let err = cache.validate_token(&no_subject).await.unwrap_err();
+            assert_eq!(err.reason, AuthFailureReason::MalformedCredential);
+
+            let token = sign_ml_dsa_token(&ml_dsa, &issuer, &config.audience);
+            for alg in ["EdDSA", "ES256", "HS256", "RS256", "none"] {
+                let forged = token_with_header_alg(&token, alg);
+                let err = cache.validate_token(&forged).await.unwrap_err();
+                assert_eq!(err.reason, AuthFailureReason::InvalidCredential, "{alg}");
+            }
+        }
+
+        #[tokio::test]
+        async fn ml_dsa_87_keys_must_be_named_by_their_thumbprint() {
+            let (ml_dsa, mut ml_dsa_jwk) = ml_dsa_test_key();
+            ml_dsa_jwk["kid"] = serde_json::json!("issuer-key-1");
+            let rsa = rsa_test_key("rsa-key");
+            let jwks = serde_json::json!({ "keys": [ml_dsa_jwk, rsa.jwk] });
+            let (cache, issuer, config, _server) = cache_from_jwks(jwks).await;
+            assert!(!cache.keys.read().await.contains_key("issuer-key-1"));
+            let token = sign_ml_dsa_token(&ml_dsa, &issuer, &config.audience);
+            assert!(cache.validate_token(&token).await.is_err());
+        }
+
+        #[test]
+        fn only_profile_algorithms_parse() {
+            for accepted in [
+                "RS256",
+                "RS384",
+                "RS512",
+                "PS256",
+                "PS384",
+                "PS512",
+                "ES384",
+                "ML-DSA-87",
+            ] {
+                assert!(OidcAlgorithm::parse(accepted).is_some(), "{accepted}");
+            }
+            for refused in ["ES256", "EdDSA", "HS256", "HS384", "HS512", "none", "ES512"] {
+                assert!(OidcAlgorithm::parse(refused).is_none(), "{refused}");
+            }
+            assert_eq!(
+                OidcAlgorithm::parse("RS256"),
+                Some(OidcAlgorithm::Jwt(Algorithm::from_str("RS256").unwrap()))
+            );
         }
 
         #[tokio::test]
@@ -2382,11 +2592,11 @@ mod tests {
 
         #[tokio::test]
         async fn header_alg_mismatch_rejected() {
-            let ec = ec_test_key("ec", "P-256");
+            let ec = ec_test_key("ec", "P-384");
             let jwks = serde_json::json!({ "keys": [ec.jwk] });
             let (cache, issuer, config, _server) = cache_from_jwks(jwks).await;
             let token = sign_token(&ec, &issuer, &config.audience, "user-1");
-            let forged = token_with_header_alg(&token, Algorithm::HS256);
+            let forged = token_with_header_alg(&token, "HS256");
             let err = cache.validate_token(&forged).await.unwrap_err();
             assert_eq!(err.status.code(), tonic::Code::Unauthenticated);
         }
@@ -2548,16 +2758,16 @@ mod tests {
         #[tokio::test]
         async fn duplicate_kid_conflicting_algorithms_poison_pill() {
             let rsa = rsa_test_key("conflict");
-            let eddsa = ed25519_test_key("conflict");
-            let jwks = serde_json::json!({ "keys": [rsa.jwk, eddsa.jwk] });
+            let es384 = ec_test_key("conflict", "P-384");
+            let jwks = serde_json::json!({ "keys": [rsa.jwk, es384.jwk] });
             let (cache, issuer, config, _server) = cache_from_jwks(jwks).await;
 
             let rsa_token = sign_token(&rsa, &issuer, &config.audience, "rsa-user");
             let err = cache.validate_token(&rsa_token).await.unwrap_err();
             assert_eq!(err.status.code(), tonic::Code::Unauthenticated);
 
-            let eddsa_token = sign_token(&eddsa, &issuer, &config.audience, "eddsa-user");
-            let err = cache.validate_token(&eddsa_token).await.unwrap_err();
+            let es384_token = sign_token(&es384, &issuer, &config.audience, "es384-user");
+            let err = cache.validate_token(&es384_token).await.unwrap_err();
             assert_eq!(err.status.code(), tonic::Code::Unauthenticated);
         }
     }

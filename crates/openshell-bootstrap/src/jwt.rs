@@ -4,13 +4,14 @@
 //! Gateway-minted JWT signing-key generation.
 //!
 //! The gateway mints per-sandbox identity tokens (see PR 2 of the
-//! per-sandbox identity series, issue #1354) signed with an Ed25519
-//! keypair generated once at gateway init and persisted alongside the
+//! per-sandbox identity series, issue #1354) signed with an ML-DSA-87
+//! key generated once at gateway init and persisted alongside the
 //! existing PKI bundle. The signing key never leaves the gateway; the
-//! public key plus a stable `kid` are consumed by the gateway's own
-//! validator and any future external verifiers.
+//! public key plus its `kid` are consumed by the gateway's own validator
+//! and any external verifiers.
 
 use miette::{IntoDiagnostic, Result, WrapErr};
+use openshell_crypto::jws;
 
 /// All PEM-encoded material needed to mint and validate sandbox JWTs.
 ///
@@ -19,56 +20,34 @@ use miette::{IntoDiagnostic, Result, WrapErr};
 /// any other replica). The `kid` is published in every minted JWT's
 /// header so the validator can pick the right key after a future rotation.
 pub struct JwtKeyMaterial {
-    /// PKCS#8 PEM-encoded Ed25519 private key.
+    /// PKCS#8 PEM-encoded ML-DSA-87 private key (RFC 9881 seed form).
     pub signing_key_pem: String,
-    /// `SubjectPublicKeyInfo` PEM-encoded Ed25519 public key.
+    /// `SubjectPublicKeyInfo` PEM-encoded ML-DSA-87 public key (RFC 9881).
     pub public_key_pem: String,
-    /// Stable identifier derived from the public key (SHA-256 hex prefix).
-    /// Embedded in every minted JWT's `kid` header so future rotation can
-    /// be performed in-place by adding a second key without breaking
+    /// The public key's RFC 7638 JWK thumbprint. Every minted JWT carries it
+    /// as `kid`, so a rotation can add a second key without breaking
     /// in-flight tokens.
     pub kid: String,
 }
 
-/// Generate a fresh Ed25519 JWT signing key.
+/// Generate a fresh ML-DSA-87 JWT signing key.
 ///
-/// Output PEM is in the formats `jsonwebtoken` consumes via
-/// `EncodingKey::from_ed_pem` (signing) and `DecodingKey::from_ed_pem`
-/// (validation), so the gateway can round-trip its own tokens with no
-/// further conversion.
+/// The PEM forms are those `openshell_crypto::jws` reads: `PRIVATE KEY` for
+/// signing and `PUBLIC KEY` for verification.
 pub fn generate_jwt_key() -> Result<JwtKeyMaterial> {
-    let keypair = openshell_crypto::pki::generate_jwt_keypair()
+    let (key, pkcs8) = jws::SigningKey::generate()
         .into_diagnostic()
-        .wrap_err("failed to generate Ed25519 JWT signing key")?;
-    let signing_key_pem = keypair.serialize_pem().into_diagnostic()?;
-    let public_key_pem = keypair.public_key_pem();
-    let kid = kid_from_public_key_der(&keypair.public_key_der())?;
+        .wrap_err("failed to generate ML-DSA-87 JWT signing key")?;
+    let public_key_pem = key
+        .verifying_key()
+        .into_diagnostic()
+        .wrap_err("failed to derive the ML-DSA-87 JWT verification key")?
+        .spki_pem();
     Ok(JwtKeyMaterial {
-        signing_key_pem,
+        signing_key_pem: jws::pkcs8_pem(&pkcs8).to_string(),
         public_key_pem,
-        kid,
+        kid: key.key_id().to_string(),
     })
-}
-
-/// Stable `kid` derived from the SHA-256 of the public-key DER.
-///
-/// First 16 bytes hex-encoded — collision-resistant for the small N of
-/// signing keys a single deployment ever has, while staying short enough
-/// to keep JWT headers compact.
-fn kid_from_public_key_der(public_key_der: &[u8]) -> Result<String> {
-    let digest = openshell_crypto::sha256(public_key_der)
-        .into_diagnostic()
-        .wrap_err("failed to derive JWT signing key ID")?;
-    Ok(hex_encode_prefix(&digest, 16))
-}
-
-fn hex_encode_prefix(bytes: &[u8], n: usize) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::with_capacity(n * 2);
-    for byte in bytes.iter().take(n) {
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
 }
 
 #[cfg(test)]
@@ -80,23 +59,14 @@ mod tests {
         let material = generate_jwt_key().expect("generate_jwt_key");
         assert!(material.signing_key_pem.contains("BEGIN PRIVATE KEY"));
         assert!(material.public_key_pem.contains("BEGIN PUBLIC KEY"));
-        assert_eq!(material.kid.len(), 32, "kid is 16 bytes hex-encoded");
-        assert!(material.kid.chars().all(|c| c.is_ascii_hexdigit()));
-    }
-
-    #[test]
-    fn kid_is_stable_for_identical_public_keys() {
-        // Same input -> same kid. Hash of a fixed byte string.
-        let kid_a = kid_from_public_key_der(b"abc").unwrap();
-        let kid_b = kid_from_public_key_der(b"abc").unwrap();
-        assert_eq!(kid_a, kid_b);
-    }
-
-    #[test]
-    fn kid_differs_for_different_public_keys() {
-        let kid_a = kid_from_public_key_der(b"first").unwrap();
-        let kid_b = kid_from_public_key_der(b"second").unwrap();
-        assert_ne!(kid_a, kid_b);
+        let signing = jws::SigningKey::from_pkcs8_pem(material.signing_key_pem.as_bytes())
+            .expect("ML-DSA-87 signing key");
+        let verifying = jws::VerifyingKey::from_spki_pem(material.public_key_pem.as_bytes())
+            .expect("ML-DSA-87 verification key");
+        assert_eq!(signing.key_id(), material.kid);
+        assert_eq!(verifying.key_id(), material.kid);
+        // An RFC 7638 SHA-256 thumbprint, base64url without padding.
+        assert_eq!(material.kid.len(), 43);
     }
 
     #[test]

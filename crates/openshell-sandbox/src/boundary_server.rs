@@ -5415,7 +5415,6 @@ mod linux {
         use openshell_sandbox_backend::proto::{exchange_frame::Payload, mediate_frame};
         use openshell_sandbox_backend::protobuf::WireMessage as _;
         use openshell_sandbox_backend::runtime_routed::{RuntimeRouter, new_route_handle};
-        use rcgen::PKCS_ED25519;
 
         use crate::boundary_io::test_proc_stat::{
             ProcessGroupKillGuard, process_group_of, process_parent, process_stopped,
@@ -5559,25 +5558,29 @@ mod linux {
             openshell_sandbox_backend::boundary_protocol::SupervisorInstanceId::new()
         }
 
+        /// An ML-DSA-87 gateway key: its PKCS#8 PEM and its verification key.
+        fn test_gateway_key() -> (String, GatewayVerificationKey) {
+            let (key, pkcs8) =
+                openshell_crypto::jws::SigningKey::generate().expect("generate gateway key");
+            let verification_key = GatewayVerificationKey {
+                key_id: key.key_id().to_string(),
+                public_key_pem: key.verifying_key().unwrap().spki_pem(),
+            };
+            (
+                openshell_crypto::jws::pkcs8_pem(&pkcs8).to_string(),
+                verification_key,
+            )
+        }
+
         fn test_verification_key() -> GatewayVerificationKey {
-            let key = openshell_crypto::pki::generate_keypair_for(&PKCS_ED25519)
-                .expect("generate gateway key");
-            GatewayVerificationKey {
-                key_id: "test-key".to_string(),
-                public_key_pem: key.public_key_pem(),
-            }
+            test_gateway_key().1
         }
 
         fn test_auth_material(sandbox_id: &str) -> (GatewayVerificationKey, String) {
-            let key = openshell_crypto::pki::generate_keypair_for(&PKCS_ED25519)
-                .expect("generate gateway key");
-            let verification_key = GatewayVerificationKey {
-                key_id: "test-key".to_string(),
-                public_key_pem: key.public_key_pem(),
-            };
-            let issuer = SessionJwtIssuer::from_ed25519_pem(
-                key.serialize_pem().unwrap().as_bytes(),
-                "test-key",
+            let (signing_pem, verification_key) = test_gateway_key();
+            let issuer = SessionJwtIssuer::from_pkcs8_pem(
+                signing_pem.as_bytes(),
+                verification_key.key_id.clone(),
                 "test-gateway",
                 Some(DEFAULT_SESSION_TOKEN_TTL),
                 Arc::new(SystemJwtClock),
@@ -5735,7 +5738,7 @@ mod linux {
                 child_env: std::collections::HashMap::new(),
             };
             let debug = format!("{config:?}");
-            assert!(debug.contains("test-key"));
+            assert!(debug.contains(&verification_key.key_id));
             assert!(!debug.contains(&verification_key.public_key_pem));
         }
 
@@ -8793,21 +8796,17 @@ mod linux {
 
         impl TestGateway {
             fn new() -> Self {
-                let key = openshell_crypto::pki::generate_keypair_for(&PKCS_ED25519)
-                    .expect("generate gateway key");
+                let (signing_pem, verification_key) = test_gateway_key();
                 Self {
-                    verification_key: GatewayVerificationKey {
-                        key_id: "test-key".to_string(),
-                        public_key_pem: key.public_key_pem(),
-                    },
-                    issuer: SessionJwtIssuer::from_ed25519_pem(
-                        key.serialize_pem().unwrap().as_bytes(),
-                        "test-key",
+                    issuer: SessionJwtIssuer::from_pkcs8_pem(
+                        signing_pem.as_bytes(),
+                        verification_key.key_id.clone(),
                         "test-gateway",
                         Some(DEFAULT_SESSION_TOKEN_TTL),
                         Arc::new(SystemJwtClock),
                     )
                     .expect("test session issuer"),
+                    verification_key,
                 }
             }
 

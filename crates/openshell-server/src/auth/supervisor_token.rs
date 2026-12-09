@@ -5,7 +5,7 @@
 //! for the private assignment stream.
 //!
 //! The token is minted and verified by the launch-signing
-//! [`super::sandbox_jwt::SandboxSessionJwtAuthority`] with the same Ed25519
+//! [`super::sandbox_jwt::SandboxSessionJwtAuthority`] with the same ML-DSA-87
 //! key, key ID, and gateway identity as the sandbox session tokens, under a
 //! distinct profile (`typ`, subject, claims), so no sandbox, extension, user,
 //! or peer credential is accepted on the stream and the supervisor token is
@@ -15,7 +15,6 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use jsonwebtoken::decode_header;
 use openshell_core::jwt::SUPERVISOR_JWT_TYPE;
 use openshell_supervisor_control::HostIdentity;
 
@@ -54,7 +53,9 @@ impl Authenticator for SupervisorTokenAuthenticator {
         let Some(token) = bearer_credential(headers) else {
             return Ok(Authentication::NotApplicable);
         };
-        let Ok(header) = decode_header(token) else {
+        // Route by `typ` without interpreting `alg`, so a supervisor-typed
+        // token of another algorithm is refused here, not passed along.
+        let Ok(header) = openshell_crypto::jws::decode_header(token) else {
             return Ok(Authentication::NotApplicable);
         };
         if header.typ.as_deref() != Some(SUPERVISOR_JWT_TYPE) {
@@ -183,5 +184,34 @@ mod tests {
             .await
             .expect("own token verifies");
         assert!(matches!(rejection, Authentication::Accepted(_)));
+    }
+
+    #[tokio::test]
+    async fn supervisor_typed_tokens_of_another_algorithm_are_refused() {
+        use base64::Engine as _;
+        let attach = "/openshell.supervisor.host.v1.SupervisorHost/Attach";
+        let gateway = authority("test-gateway");
+        let minted = gateway
+            .mint_supervisor_token(Duration::from_mins(15))
+            .expect("mint");
+        let token = minted.token.expose_secret();
+        let kid = openshell_crypto::jws::decode_header(token).unwrap().kid;
+        let (_, rest) = token.split_once('.').unwrap();
+        let authenticator = SupervisorTokenAuthenticator::new(gateway);
+        for alg in ["EdDSA", "ES256", "HS256"] {
+            let header = serde_json::json!({"alg": alg, "kid": kid, "typ": SUPERVISOR_JWT_TYPE});
+            let classical = format!(
+                "{}.{rest}",
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(header.to_string())
+            );
+            // The peek routes the token here despite its algorithm, and
+            // verification refuses it rather than passing it along.
+            let rejection = authenticator
+                .authenticate(&headers(&classical), attach)
+                .await
+                .expect_err("classical algorithm must be refused");
+            assert_eq!(rejection.mechanism, AuthMechanism::SupervisorToken, "{alg}");
+            assert_eq!(rejection.reason, AuthFailureReason::InvalidCredential);
+        }
     }
 }

@@ -3762,7 +3762,6 @@ mod tests {
             Principal, SandboxIdentitySource, SandboxPrincipal, UserPrincipal,
         };
         use http_body_util::Full;
-        use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
         use openshell_ocsf::test_support::OcsfCapture;
         use serde::Serialize;
         use std::sync::Arc;
@@ -4114,15 +4113,10 @@ mod tests {
                 exp: 0,
                 sandbox_id: "sandbox-a".to_string(),
             };
-            let mut header = Header::new(Algorithm::EdDSA);
-            header.kid = Some(material.kid.clone());
-            encode(
-                &header,
-                &claims,
-                &EncodingKey::from_ed_pem(material.signing_key_pem.as_bytes())
-                    .expect("signing key"),
-            )
-            .expect("legacy token")
+            openshell_crypto::jws::SigningKey::from_pkcs8_pem(material.signing_key_pem.as_bytes())
+                .expect("signing key")
+                .sign(None, &claims)
+                .expect("legacy token")
         }
 
         #[tokio::test]

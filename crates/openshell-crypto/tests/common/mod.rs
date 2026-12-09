@@ -23,6 +23,8 @@ pub fn init_openssl() {
     });
 }
 
+// The OpenSSL tests assert that TLS is refused and never complete a handshake.
+#[allow(dead_code)]
 pub fn handshake(
     client: rustls::ClientConfig,
     server: rustls::ServerConfig,

@@ -7,7 +7,7 @@ use crate::builders::ContextRef;
 use crate::enums::{ActionId, ActivityId, DispositionId, SeverityId, StatusId};
 use crate::events::base_event::BaseEventData;
 use crate::events::{NetworkActivityEvent, OcsfEvent};
-use crate::objects::{Actor, ConnectionInfo, Endpoint, FirewallRule};
+use crate::objects::{Actor, ConnectionInfo, Endpoint, FirewallRule, Tls};
 
 /// Builder for Network Activity [4001] events.
 pub struct NetworkActivityBuilder<'a, EndpointState = MissingNetworkEndpoint> {
@@ -23,6 +23,7 @@ pub struct NetworkActivityBuilder<'a, EndpointState = MissingNetworkEndpoint> {
     actor: Option<Actor>,
     firewall_rule: Option<FirewallRule>,
     connection_info: Option<ConnectionInfo>,
+    tls: Option<Tls>,
     observation_point_id: Option<u8>,
     message: Option<String>,
     status_detail: Option<String>,
@@ -63,6 +64,7 @@ impl<'a> NetworkActivityBuilder<'a, MissingNetworkEndpoint> {
             actor: None,
             firewall_rule: None,
             connection_info: None,
+            tls: None,
             observation_point_id: None,
             message: None,
             status_detail: None,
@@ -122,6 +124,7 @@ impl<'a, EndpointState> NetworkActivityBuilder<'a, EndpointState> {
             actor: self.actor,
             firewall_rule: self.firewall_rule,
             connection_info: self.connection_info,
+            tls: self.tls,
             observation_point_id: self.observation_point_id,
             message: self.message,
             status_detail: self.status_detail,
@@ -148,6 +151,7 @@ impl<'a, EndpointState> NetworkActivityBuilder<'a, EndpointState> {
             actor: self.actor,
             firewall_rule: self.firewall_rule,
             connection_info: self.connection_info,
+            tls: self.tls,
             observation_point_id: self.observation_point_id,
             message: self.message,
             status_detail: self.status_detail,
@@ -165,6 +169,12 @@ impl<'a, EndpointState> NetworkActivityBuilder<'a, EndpointState> {
     #[must_use]
     pub fn connection_info(mut self, info: ConnectionInfo) -> Self {
         self.connection_info = Some(info);
+        self
+    }
+    /// Set the negotiated TLS of the connection.
+    #[must_use]
+    pub fn tls(mut self, tls: Tls) -> Self {
+        self.tls = Some(tls);
         self
     }
     #[must_use]
@@ -251,6 +261,7 @@ impl NetworkActivityBuilder<'_, HasNetworkEndpoint> {
             actor: self.actor,
             firewall_rule: self.firewall_rule,
             connection_info: self.connection_info,
+            tls: self.tls,
             action: self.action,
             disposition: self.disposition,
             observation_point_id: self.observation_point_id,

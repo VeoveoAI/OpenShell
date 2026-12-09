@@ -708,8 +708,8 @@ server:
     # -- K8s secret mounted into sandbox pods for mTLS to the server.
     clientTlsSecretName: openshell-client-tls
   # Gateway-minted sandbox JWT signing keys. The certgen hook generates an
-  # Ed25519 keypair and writes it to a secret containing signing.pem (PKCS#8),
-  # public.pem (SPKI), and kid (plain text). The hook runs in full PKI mode when
+  # ML-DSA-87 keypair and writes it to a secret containing signing.pem (PKCS#8),
+  # public.pem (SPKI), and kid (its RFC 7638 thumbprint). The hook runs in full PKI mode when
   # pkiInitJob.enabled=true unless certManager.enabled=true, which takes
   # precedence and runs the hook in JWT-only mode.
   sandboxJwt:
@@ -872,7 +872,11 @@ certManager:
   # Only set to false if you mount the client CA from a separate secret via
   # server.tls.clientCaSecretName.
   clientCaFromServerTlsSecret: true
-  # -- Duration for cert-manager-issued certificates.
+  # -- Duration of the cert-manager CA certificate (P-384).
+  caDuration: 26280h
+  # -- Renewal window of the cert-manager CA certificate.
+  caRenewBefore: 8760h
+  # -- Duration for cert-manager-issued certificates (P-384).
   certificateDuration: 8760h
   # -- Renewal window for cert-manager-issued certificates.
   certificateRenewBefore: 720h

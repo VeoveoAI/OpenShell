@@ -12,7 +12,7 @@ rust-version.workspace = true
 
 [dependencies]
 openshell-sandbox-backend = { path = "../openshell-sandbox-backend" }
-openshell-core = { path = "../openshell-core", features = ["jwt"] }
+openshell-core = { path = "../openshell-core", features = ["jwt", "ssh"] }
 openshell-isolation-interface = { path = "../openshell-isolation-interface" }
 openshell-ocsf = { path = "../openshell-ocsf" }
 

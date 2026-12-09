@@ -800,8 +800,14 @@ mod tests {
             .await
             .expect("lost response retry")
             .into_inner();
-        assert_eq!(replayed.token, second.token);
-        assert_eq!(replayed.sandbox_token, second.sandbox_token);
+        // The replay re-signs the committed successor. ML-DSA-87 signatures are
+        // randomized, so compare the signed header and claims, not the bytes.
+        let signed = |token: &str| token.rsplit_once('.').map(|(signed, _)| signed.to_string());
+        assert_eq!(signed(&replayed.token), signed(&second.token));
+        assert_eq!(
+            signed(&replayed.sandbox_token),
+            signed(&second.sandbox_token)
+        );
         assert_eq!(replayed.expiration_time, second.expiration_time);
         assert_eq!(
             replayed.sandbox_expiration_time,

@@ -4658,13 +4658,13 @@ mod tests {
     }
 
     fn test_certificate() -> TestCertificate {
-        test_certificate_with_protocol_versions(&[&rustls::version::TLS13])
+        openshell_crypto::tls::ensure_default_provider();
+        test_certificate_with(openshell_crypto::tls::server_builder())
     }
 
-    fn test_certificate_with_protocol_versions(
-        protocol_versions: &[&'static rustls::SupportedProtocolVersion],
+    fn test_certificate_with(
+        builder: rustls::ConfigBuilder<rustls::ServerConfig, rustls::WantsVerifier>,
     ) -> TestCertificate {
-        openshell_crypto::tls::ensure_default_provider();
         let material =
             generate_sandbox_tls_material(test_session_id()).expect("generate test material");
         let certificates =
@@ -4676,11 +4676,10 @@ mod tests {
             .transpose()
             .expect("parse server private key")
             .expect("server private key");
-        let mut server_config =
-            openshell_crypto::tls::server_builder_with_protocol_versions(protocol_versions)
-                .with_no_client_auth()
-                .with_single_cert(certificates, private_key)
-                .expect("build test TLS server config");
+        let mut server_config = builder
+            .with_no_client_auth()
+            .with_single_cert(certificates, private_key)
+            .expect("build test TLS server config");
         server_config.alpn_protocols = vec![b"h2".to_vec()];
         TestCertificate {
             client_tls: SandboxTlsClientConfig {
@@ -5173,7 +5172,15 @@ mod tests {
 
     #[tokio::test]
     async fn tls_tcp_rejects_tls12_only_server() {
-        let certificate = test_certificate_with_protocol_versions(&[&rustls::version::TLS12]);
+        openshell_crypto::tls::ensure_default_provider();
+        // A legacy peer outside the profile: the facade offers no TLS 1.2
+        // cipher suite, so this test builds the server from rustls directly.
+        let legacy = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS12])
+        .expect("TLS 1.2 server");
+        let certificate = test_certificate_with(legacy);
         let (address, server) = spawn_tls_boundary(certificate.server_config, "a".repeat(32)).await;
         let client_config = tls_client_config(&certificate.client_tls).expect("client TLS config");
         let server_name =

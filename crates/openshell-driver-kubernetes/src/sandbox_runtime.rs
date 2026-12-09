@@ -98,10 +98,13 @@ pub struct ProxyCaMaterial {
     pub private_key_pem: String,
 }
 
+/// Generate the per-generation proxy CA: P-384, valid for
+/// [`openshell_crypto::pki::CA_LIFETIME`]. A new launch generation gets a new CA.
 pub fn generate_proxy_ca_material() -> Result<ProxyCaMaterial, String> {
     let key = openshell_crypto::pki::generate_keypair()
         .map_err(|error| format!("generate proxy CA key: {error}"))?;
     let mut params = CertificateParams::default();
+    openshell_crypto::pki::CA_LIFETIME.apply(&mut params);
     params.is_ca = IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
     params
         .distinguished_name

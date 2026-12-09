@@ -86,6 +86,7 @@ wrappers = [
     "russh",
     "rustls",
     "rustls-webpki",
+    "veoveo-jose",
 ]
 
 [[bans.deny]]
@@ -143,6 +144,13 @@ wrappers = [
 ]
 
 [[bans.deny]]
+name = "veoveo-jose"
+reason = "ML-DSA-87 JWS is a backend of openshell-crypto; use its jws module."
+wrappers = [
+    "openshell-crypto",
+]
+
+[[bans.deny]]
 name = "sha1"
 reason = "Use openshell-crypto; exceptions are classified in CRYPTO.md."
 wrappers = [
@@ -190,6 +198,7 @@ wrappers = [
     "sqlx-macros-core",
     "sqlx-postgres",
     "ssh-key",
+    "veoveo-jose",
 ]
 
 [[bans.deny]]
@@ -416,5 +425,9 @@ reason = "SSH ciphers are dependency-owned."
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-# OpenShell's Cedar (ai-openshell), pinned by commit in Cargo.toml.
-allow-git = ["https://github.com/ai-openshell/cedar.git"]
+# OpenShell's Cedar (ai-openshell), pinned by commit in Cargo.toml, and
+# Veoveo's ML-DSA-87 JWS (veoveo-jose), pinned by commit and wrapped above.
+allow-git = [
+    "https://github.com/ai-openshell/cedar.git",
+    "https://github.com/VeoveoAI/veoveo-core",
+]

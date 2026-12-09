@@ -19,8 +19,16 @@
 //!   picks them up automatically.
 //!
 //! Both modes share the same idempotency contract: all targets present →
-//! skip; legacy TLS-only state → add the JWT signing material; partial
-//! state → error with a recovery hint; nothing present → generate and write.
+//! renew what is due (below) or skip; legacy TLS-only state → add the JWT
+//! signing material; partial state → error with a recovery hint; nothing
+//! present → generate and write.
+//!
+//! Every run also renews existing material. A CA that is not P-384 or is
+//! within a year of expiry is replaced with everything it issued; a server or
+//! client certificate that is not P-384 or is within 30 days of expiry is
+//! reissued (from the existing CA in local mode, which keeps `ca.key`; with a
+//! new CA in Kubernetes mode, whose Secrets do not). A JWT signing key that is
+//! not ML-DSA-87 is replaced. Old material is never migrated.
 
 use clap::Args;
 use k8s_openapi::ByteString;
@@ -28,8 +36,9 @@ use k8s_openapi::api::core::v1::{ConfigMap, Secret};
 use kube::Client;
 use kube::api::{Api, ObjectMeta, PostParams};
 use miette::{IntoDiagnostic, Result, WrapErr};
-use openshell_bootstrap::pki::{DEFAULT_SERVER_SANS, PkiBundle, generate_pki};
+use openshell_bootstrap::pki::{DEFAULT_SERVER_SANS, PkiBundle, generate_pki, issue_leaves};
 use openshell_core::paths::{create_dir_restricted, set_file_owner_only};
+use openshell_crypto::pki::{CA_LIFETIME, LEAF_LIFETIME, inspect_pem};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -135,6 +144,47 @@ pub async fn run(args: CertgenArgs) -> Result<()> {
     }
 }
 
+// ─────────────────────────────── Renewal ───────────────────────────────
+
+/// What existing certificate material needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Renewal {
+    /// Every certificate is P-384 and outside its renewal window.
+    Current,
+    /// Issue new server and client certificates; the CA stays.
+    Leaves,
+    /// Replace the CA and every certificate it issued.
+    Authority,
+}
+
+fn tls_renewal(ca_pem: &str, leaf_pems: &[&str], now: std::time::SystemTime) -> Result<Renewal> {
+    let inspect = |pem: &str| {
+        inspect_pem(pem)
+            .into_diagnostic()
+            .wrap_err("failed to read an existing certificate")
+    };
+    let ca = inspect(ca_pem)?;
+    if !ca.follows_profile() || CA_LIFETIME.renewal_due(&ca, now) {
+        return Ok(Renewal::Authority);
+    }
+    for leaf in leaf_pems {
+        let leaf = inspect(leaf)?;
+        if !leaf.follows_profile() || LEAF_LIFETIME.renewal_due(&leaf, now) {
+            return Ok(Renewal::Leaves);
+        }
+    }
+    Ok(Renewal::Current)
+}
+
+/// Whether the JWT signing material is an ML-DSA-87 pair named by its
+/// thumbprint. Anything else, including Ed25519 material, is replaced.
+fn jwt_follows_profile(signing_pem: &str, public_pem: &str, kid: &str) -> bool {
+    use openshell_crypto::jws::{SigningKey, VerifyingKey};
+    let kid = kid.trim();
+    SigningKey::from_pkcs8_pem(signing_pem.as_bytes()).is_ok_and(|key| key.key_id() == kid)
+        && VerifyingKey::from_spki_pem(public_pem.as_bytes()).is_ok_and(|key| key.key_id() == kid)
+}
+
 // ─────────────────────────── Kubernetes mode ───────────────────────────
 
 #[derive(Debug, PartialEq, Eq)]
@@ -171,18 +221,26 @@ async fn run_kubernetes(args: &CertgenArgs, bundle: &PkiBundle) -> Result<()> {
             .jwt_secret_name
             .as_deref()
             .ok_or_else(|| miette::miette!("--jwt-secret-name is required"))?;
-        let jwt_exists = api
+        let existing = api
             .get_opt(jwt_name)
             .await
             .into_diagnostic()
-            .wrap_err_with(|| format!("failed to read secret {jwt_name}"))?
-            .is_some();
-        if jwt_exists {
-            info!(
-                namespace = %namespace,
-                jwt = %jwt_name,
-                "JWT signing secret already exists, skipping."
-            );
+            .wrap_err_with(|| format!("failed to read secret {jwt_name}"))?;
+        if let Some(existing) = existing {
+            if secret_jwt_follows_profile(&existing) {
+                info!(
+                    namespace = %namespace,
+                    jwt = %jwt_name,
+                    "JWT signing secret already exists, skipping."
+                );
+            } else {
+                replace_jwt_secret(&api, jwt_name, bundle).await?;
+                info!(
+                    namespace = %namespace,
+                    jwt = %jwt_name,
+                    "JWT signing secret was not ML-DSA-87; replaced."
+                );
+            }
             return Ok(());
         }
 
@@ -212,39 +270,69 @@ async fn run_kubernetes(args: &CertgenArgs, bundle: &PkiBundle) -> Result<()> {
         .client_secret_name
         .as_deref()
         .ok_or_else(|| miette::miette!("--client-secret-name is required"))?;
-    let server_exists = api
+    let server = api
         .get_opt(server_name)
         .await
         .into_diagnostic()
-        .wrap_err_with(|| format!("failed to read secret {server_name}"))?
-        .is_some();
-    let client_exists = api
+        .wrap_err_with(|| format!("failed to read secret {server_name}"))?;
+    let client = api
         .get_opt(client_name)
         .await
         .into_diagnostic()
-        .wrap_err_with(|| format!("failed to read secret {client_name}"))?
-        .is_some();
+        .wrap_err_with(|| format!("failed to read secret {client_name}"))?;
 
     let jwt_name = args
         .jwt_secret_name
         .as_deref()
         .ok_or_else(|| miette::miette!("--jwt-secret-name is required"))?;
-    let jwt_exists = api
+    let jwt = api
         .get_opt(jwt_name)
         .await
         .into_diagnostic()
-        .wrap_err_with(|| format!("failed to read secret {jwt_name}"))?
-        .is_some();
+        .wrap_err_with(|| format!("failed to read secret {jwt_name}"))?;
 
-    match decide_k8s(server_exists, client_exists, jwt_exists) {
+    match decide_k8s(server.is_some(), client.is_some(), jwt.is_some()) {
         K8sAction::SkipExists => {
-            info!(
-                namespace = %namespace,
-                server = %server_name,
-                client = %client_name,
-                jwt = %jwt_name,
-                "PKI secrets already exist, skipping."
-            );
+            let (Some(server), Some(client), Some(jwt)) = (server, client, jwt) else {
+                unreachable!("decide_k8s skips only when all three secrets exist");
+            };
+            // The Secrets carry no CA key, so any due certificate replaces
+            // the whole PKI.
+            let renewal = tls_renewal(
+                &secret_text(&server, server_name, "ca.crt")?,
+                &[
+                    &secret_text(&server, server_name, "tls.crt")?,
+                    &secret_text(&client, client_name, "tls.crt")?,
+                ],
+                std::time::SystemTime::now(),
+            )?;
+            if renewal != Renewal::Current {
+                replace_tls_secrets(&api, server_name, client_name, bundle).await?;
+                info!(
+                    namespace = %namespace,
+                    server = %server_name,
+                    client = %client_name,
+                    ?renewal,
+                    "PKI was not P-384 or was due for renewal; replaced with a new CA."
+                );
+            }
+            if !secret_jwt_follows_profile(&jwt) {
+                replace_jwt_secret(&api, jwt_name, bundle).await?;
+                info!(
+                    namespace = %namespace,
+                    jwt = %jwt_name,
+                    "JWT signing secret was not ML-DSA-87; replaced."
+                );
+            }
+            if renewal == Renewal::Current && secret_jwt_follows_profile(&jwt) {
+                info!(
+                    namespace = %namespace,
+                    server = %server_name,
+                    client = %client_name,
+                    jwt = %jwt_name,
+                    "PKI secrets already exist and are current, skipping."
+                );
+            }
             return Ok(());
         }
         K8sAction::PartialState => {
@@ -325,6 +413,74 @@ async fn create_tls_secrets(
         .into_diagnostic()
         .wrap_err_with(|| format!("failed to create secret {client_name}"))?;
     Ok(())
+}
+
+fn secret_text(secret: &Secret, name: &str, key: &str) -> Result<String> {
+    let value = secret
+        .data
+        .as_ref()
+        .and_then(|data| data.get(key))
+        .ok_or_else(|| miette::miette!("secret {name} has no {key} key"))?;
+    String::from_utf8(value.0.clone())
+        .into_diagnostic()
+        .wrap_err_with(|| format!("{key} in secret {name} is not valid UTF-8"))
+}
+
+fn secret_jwt_follows_profile(secret: &Secret) -> bool {
+    let text = |key| secret_text(secret, "jwt", key).unwrap_or_default();
+    jwt_follows_profile(&text("signing.pem"), &text("public.pem"), &text("kid"))
+}
+
+async fn replace_secret(api: &Api<Secret>, name: &str, secret: &Secret) -> Result<()> {
+    api.replace(name, &PostParams::default(), secret)
+        .await
+        .into_diagnostic()
+        .wrap_err_with(|| format!("failed to replace secret {name}"))?;
+    Ok(())
+}
+
+async fn replace_tls_secrets(
+    api: &Api<Secret>,
+    server_name: &str,
+    client_name: &str,
+    bundle: &PkiBundle,
+) -> Result<()> {
+    replace_secret(
+        api,
+        server_name,
+        &tls_secret(
+            server_name,
+            &bundle.server_cert_pem,
+            &bundle.server_key_pem,
+            &bundle.ca_cert_pem,
+        ),
+    )
+    .await?;
+    replace_secret(
+        api,
+        client_name,
+        &tls_secret(
+            client_name,
+            &bundle.client_cert_pem,
+            &bundle.client_key_pem,
+            &bundle.ca_cert_pem,
+        ),
+    )
+    .await
+}
+
+async fn replace_jwt_secret(api: &Api<Secret>, name: &str, bundle: &PkiBundle) -> Result<()> {
+    replace_secret(
+        api,
+        name,
+        &jwt_signing_secret(
+            name,
+            &bundle.jwt_signing_key_pem,
+            &bundle.jwt_public_key_pem,
+            &bundle.jwt_key_id,
+        ),
+    )
+    .await
 }
 
 fn extract_ca_from_secret(secret: &Secret, name: &str) -> Result<String> {
@@ -657,18 +813,7 @@ fn run_local(dir: &Path, server_sans: &[String]) -> Result<()> {
 
     let bundle = match decide_local(paths.tls_existence_count(), paths.jwt_existence_count()) {
         LocalAction::Skip => {
-            let missing_sans = missing_required_server_sans(&paths, server_sans)?;
-            if missing_sans.is_empty() {
-                info!(dir = %dir.display(), "PKI files already exist, skipping.");
-            } else {
-                let bundle = generate_pki(server_sans)?;
-                write_local_tls_bundle(&bundle, &paths)?;
-                info!(
-                    dir = %dir.display(),
-                    missing_sans = %format_cert_sans(&missing_sans),
-                    "server TLS certificate refreshed for current SAN set.",
-                );
-            }
+            renew_local(dir, &paths, server_sans, std::time::SystemTime::now())?;
             read_local_bundle(&paths)?
         }
         LocalAction::CreateJwtOnly => {
@@ -685,6 +830,7 @@ fn run_local(dir: &Path, server_sans: &[String]) -> Result<()> {
                     "PKI files refreshed for current SAN set and JWT signing material.",
                 );
             }
+            renew_local(dir, &paths, server_sans, std::time::SystemTime::now())?;
             read_local_bundle(&paths)?
         }
         LocalAction::PartialState => {
@@ -709,6 +855,75 @@ fn run_local(dir: &Path, server_sans: &[String]) -> Result<()> {
         warn!(error = %e, "failed to copy client mTLS materials for CLI auto-discovery");
     }
 
+    Ok(())
+}
+
+/// Renew complete local material: replace a due or non-profile CA with all it
+/// issued, reissue due, non-profile, or SAN-incomplete certificates from the
+/// existing CA, and replace a JWT signing key that is not ML-DSA-87.
+fn renew_local(
+    dir: &Path,
+    paths: &LocalPaths,
+    server_sans: &[String],
+    now: std::time::SystemTime,
+) -> Result<()> {
+    let existing = read_local_bundle(paths)?;
+    let mut renewal = tls_renewal(
+        &existing.ca_cert_pem,
+        &[&existing.server_cert_pem, &existing.client_cert_pem],
+        now,
+    )?;
+    let missing_sans = missing_required_server_sans(paths, server_sans)?;
+    if renewal == Renewal::Current && !missing_sans.is_empty() {
+        renewal = Renewal::Leaves;
+    }
+    match renewal {
+        Renewal::Current => {
+            info!(dir = %dir.display(), "PKI files already exist and are current, skipping.");
+        }
+        Renewal::Leaves => {
+            let leaves = issue_leaves(&existing.ca_cert_pem, &existing.ca_key_pem, server_sans)?;
+            let bundle = PkiBundle {
+                server_cert_pem: leaves.server_cert_pem,
+                server_key_pem: leaves.server_key_pem,
+                client_cert_pem: leaves.client_cert_pem,
+                client_key_pem: leaves.client_key_pem,
+                ..existing
+            };
+            write_local_tls_bundle(&bundle, paths)?;
+            info!(
+                dir = %dir.display(),
+                missing_sans = %format_cert_sans(&missing_sans),
+                "server and client certificates reissued from the existing CA.",
+            );
+        }
+        Renewal::Authority => {
+            let bundle = generate_pki(server_sans)?;
+            write_local_tls_bundle(&bundle, paths)?;
+            info!(
+                dir = %dir.display(),
+                "CA was not P-384 or was due for renewal; PKI replaced with a new CA.",
+            );
+        }
+    }
+    let current = read_local_bundle(paths)?;
+    if !jwt_follows_profile(
+        &current.jwt_signing_key_pem,
+        &current.jwt_public_key_pem,
+        &current.jwt_key_id,
+    ) {
+        let jwt = openshell_bootstrap::jwt::generate_jwt_key()?;
+        write_local_jwt_bundle(
+            &PkiBundle {
+                jwt_signing_key_pem: jwt.signing_key_pem,
+                jwt_public_key_pem: jwt.public_key_pem,
+                jwt_key_id: jwt.kid,
+                ..current
+            },
+            paths,
+        )?;
+        info!(dir = %dir.display(), "JWT signing key was not ML-DSA-87; replaced.");
+    }
     Ok(())
 }
 
@@ -980,10 +1195,169 @@ fn print_bundle(bundle: &PkiBundle) {
 #[cfg(test)]
 mod tests {
     use super::{
-        CertSan, K8sAction, LocalAction, LocalPaths, decide_k8s, decide_local, jwt_signing_secret,
-        missing_required_server_sans, read_local_bundle, staging_temp_dir, tls_secret,
-        write_local_bundle, write_local_jwt_bundle, write_local_tls_bundle,
+        CertSan, K8sAction, LocalAction, LocalPaths, Renewal, decide_k8s, decide_local,
+        jwt_follows_profile, jwt_signing_secret, missing_required_server_sans, read_local_bundle,
+        renew_local, staging_temp_dir, tls_renewal, tls_secret, write_local_bundle,
+        write_local_jwt_bundle, write_local_tls_bundle,
     };
+    use openshell_bootstrap::pki::PkiBundle;
+    use std::time::{Duration, SystemTime};
+
+    const DAY: Duration = Duration::from_hours(24);
+
+    /// A bundle as an earlier release wrote it: P-256 certificates that never
+    /// expire and a signing key that is not ML-DSA-87.
+    fn legacy_bundle() -> PkiBundle {
+        use openshell_crypto::pki::{generate_keypair_for, self_signed, signed_by};
+        let key = || generate_keypair_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let ca_key = key();
+        let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca = self_signed(ca_params, &ca_key).unwrap();
+        let leaf = |name: &str| {
+            let leaf_key = key();
+            let params = rcgen::CertificateParams::new(vec![name.to_string()]).unwrap();
+            let cert = signed_by(params, &leaf_key, &ca, &ca_key).unwrap();
+            (cert.pem(), leaf_key.serialize_pem().unwrap())
+        };
+        let (server_cert_pem, server_key_pem) = leaf("localhost");
+        let (client_cert_pem, client_key_pem) = leaf("client");
+        let jwt_key = key();
+        PkiBundle {
+            ca_cert_pem: ca.pem(),
+            ca_key_pem: ca_key.serialize_pem().unwrap(),
+            server_cert_pem,
+            server_key_pem,
+            client_cert_pem,
+            client_key_pem,
+            jwt_signing_key_pem: jwt_key.serialize_pem().unwrap(),
+            jwt_public_key_pem: jwt_key.public_key_pem(),
+            jwt_key_id: "0123456789abcdef0123456789abcdef".to_string(),
+        }
+    }
+
+    // ── Renewal ──
+
+    #[test]
+    fn tls_renewal_follows_algorithm_and_lifetime() {
+        let bundle = generate_pki(&[]).expect("generate_pki");
+        let leaves = [
+            bundle.server_cert_pem.as_str(),
+            bundle.client_cert_pem.as_str(),
+        ];
+        let now = SystemTime::now();
+        let renewal = |at| tls_renewal(&bundle.ca_cert_pem, &leaves, at).unwrap();
+        assert_eq!(renewal(now), Renewal::Current);
+        assert_eq!(renewal(now + 334 * DAY), Renewal::Current);
+        assert_eq!(renewal(now + 336 * DAY), Renewal::Leaves);
+        assert_eq!(renewal(now + 731 * DAY), Renewal::Authority);
+
+        let legacy = legacy_bundle();
+        assert_eq!(
+            tls_renewal(
+                &legacy.ca_cert_pem,
+                &[&legacy.server_cert_pem, &legacy.client_cert_pem],
+                now
+            )
+            .unwrap(),
+            Renewal::Authority
+        );
+        // A P-256 leaf under a current CA is reissued.
+        assert_eq!(
+            tls_renewal(&bundle.ca_cert_pem, &[&legacy.server_cert_pem], now).unwrap(),
+            Renewal::Leaves
+        );
+        assert!(tls_renewal("not a certificate", &[], now).is_err());
+    }
+
+    #[test]
+    fn jwt_profile_requires_an_ml_dsa_87_pair_named_by_thumbprint() {
+        let bundle = generate_pki(&[]).expect("generate_pki");
+        assert!(jwt_follows_profile(
+            &bundle.jwt_signing_key_pem,
+            &bundle.jwt_public_key_pem,
+            &format!("{}\n", bundle.jwt_key_id)
+        ));
+        let other = generate_pki(&[]).expect("generate_pki");
+        assert!(!jwt_follows_profile(
+            &bundle.jwt_signing_key_pem,
+            &other.jwt_public_key_pem,
+            &bundle.jwt_key_id
+        ));
+        let legacy = legacy_bundle();
+        assert!(!jwt_follows_profile(
+            &legacy.jwt_signing_key_pem,
+            &legacy.jwt_public_key_pem,
+            &legacy.jwt_key_id
+        ));
+    }
+
+    #[test]
+    fn renew_local_replaces_legacy_material() {
+        let parent = tempfile::tempdir().expect("tempdir");
+        let dir = parent.path().join("tls");
+        let paths = LocalPaths::resolve(&dir);
+        write_local_bundle(&dir, &legacy_bundle(), &paths).expect("write legacy bundle");
+
+        renew_local(&dir, &paths, &[], SystemTime::now()).expect("renew_local");
+
+        let renewed = read_local_bundle(&paths).expect("read_local_bundle");
+        for pem in [
+            &renewed.ca_cert_pem,
+            &renewed.server_cert_pem,
+            &renewed.client_cert_pem,
+        ] {
+            assert!(
+                openshell_crypto::pki::inspect_pem(pem)
+                    .unwrap()
+                    .follows_profile()
+            );
+        }
+        assert!(jwt_follows_profile(
+            &renewed.jwt_signing_key_pem,
+            &renewed.jwt_public_key_pem,
+            &renewed.jwt_key_id
+        ));
+    }
+
+    #[test]
+    fn renew_local_reissues_due_leaves_from_the_existing_ca() {
+        let parent = tempfile::tempdir().expect("tempdir");
+        let dir = parent.path().join("tls");
+        let paths = LocalPaths::resolve(&dir);
+        let bundle = generate_pki(&[]).expect("generate_pki");
+        write_local_bundle(&dir, &bundle, &paths).expect("write_local_bundle");
+
+        renew_local(&dir, &paths, &[], SystemTime::now()).expect("current material");
+        let unchanged = read_local_bundle(&paths).unwrap();
+        assert_eq!(unchanged.server_cert_pem, bundle.server_cert_pem);
+
+        renew_local(&dir, &paths, &[], SystemTime::now() + 340 * DAY).expect("due leaves");
+        let renewed = read_local_bundle(&paths).unwrap();
+        assert_eq!(renewed.ca_cert_pem, bundle.ca_cert_pem);
+        assert_eq!(renewed.ca_key_pem, bundle.ca_key_pem);
+        assert_ne!(renewed.server_cert_pem, bundle.server_cert_pem);
+        assert_ne!(renewed.client_cert_pem, bundle.client_cert_pem);
+        assert_eq!(renewed.jwt_key_id, bundle.jwt_key_id);
+
+        // A missing SAN reissues the leaves and keeps the CA.
+        renew_local(
+            &dir,
+            &paths,
+            &["new.example.test".to_string()],
+            SystemTime::now(),
+        )
+        .expect("new SAN");
+        assert!(
+            missing_required_server_sans(&paths, &["new.example.test".to_string()])
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            read_local_bundle(&paths).unwrap().ca_cert_pem,
+            bundle.ca_cert_pem
+        );
+    }
     use openshell_bootstrap::pki::generate_pki;
     use std::path::Path;
 

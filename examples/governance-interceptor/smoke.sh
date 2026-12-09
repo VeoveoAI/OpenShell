@@ -41,7 +41,7 @@ done
 
 TMPDIR="$(mktemp -d)"
 LOG_DIR="$TMPDIR/logs"
-JWT_DIR="$TMPDIR/jwt"
+JWT_DIR="$TMPDIR/pki/jwt"
 GATEWAY_CONFIG="$TMPDIR/gateway.toml"
 POLICY_FILE="$TMPDIR/policy.yaml"
 PROFILE_DIR="$TMPDIR/profiles"
@@ -310,16 +310,11 @@ wait_for_profile() {
   fail "$label"
 }
 
+# The gateway's certgen writes an ML-DSA-87 signing key, its public key, and
+# its RFC 7638 thumbprint as the key ID under <dir>/jwt.
 generate_gateway_jwt_bundle() {
-  if ! command -v openssl >/dev/null 2>&1; then
-    echo "openssl is required to generate local smoke-test gateway JWT keys" >&2
-    exit 1
-  fi
-
-  mkdir -p "$JWT_DIR"
-  openssl genpkey -algorithm ed25519 -out "$JWT_DIR/signing.pem" >/dev/null 2>&1
-  openssl pkey -in "$JWT_DIR/signing.pem" -pubout -out "$JWT_DIR/public.pem" >/dev/null 2>&1
-  printf '%s\n' "$RUN_ID" >"$JWT_DIR/kid"
+  "$ROOT/target/debug/openshell-gateway" generate-certs \
+    --output-dir "$(dirname "$JWT_DIR")" >/dev/null
 }
 
 write_gateway_config() {
@@ -494,7 +489,7 @@ EOF
     "denies authenticated governance bypasses without changing policy" \
     "$EXAMPLE_DIR/target/debug/governance-smoke-client" \
     "$GATEWAY_ENDPOINT" "$SANDBOX_NAME" "$sandbox_id" \
-    "$JWT_DIR/signing.pem" "$RUN_ID" "$RUN_ID"
+    "$JWT_DIR/signing.pem" "$(cat "$JWT_DIR/kid")" "$RUN_ID"
 
   local initial_policy_signature
   initial_policy_signature="$(policy_signature_for_sandbox "$SANDBOX_NAME")"

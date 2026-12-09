@@ -3508,7 +3508,7 @@ mod tests {
             &format!("userknownhostsfile {}", known_hosts.display()),
             "globalknownhostsfile /dev/null",
             &format!("hostkeyalias {alias}"),
-            "hostkeyalgorithms ssh-ed25519",
+            "hostkeyalgorithms ecdsa-sha2-nistp384",
             "verifyhostkeydns false",
             "updatehostkeys false",
         ] {

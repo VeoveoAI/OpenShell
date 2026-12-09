@@ -84,7 +84,7 @@ impl CryptoBackend for TestBackend {
 impl ProtocolBackend for TestBackend {
     fn tls_provider(&self) -> rustls::crypto::CryptoProvider {
         let mut provider = self.0.backend().tls_provider();
-        provider.cipher_suites.truncate(1);
+        provider.kx_groups.truncate(1);
         provider
     }
     fn generate_keypair(
@@ -101,6 +101,29 @@ impl ProtocolBackend for TestBackend {
     }
     fn jwt_provider(&self) -> &'static jsonwebtoken::crypto::CryptoProvider {
         &JWT_PROVIDER
+    }
+    fn generate_jws_key(
+        &self,
+    ) -> Result<
+        (
+            openshell_crypto::jws::SigningKey,
+            zeroize::Zeroizing<Vec<u8>>,
+        ),
+        openshell_crypto::jws::JwsError,
+    > {
+        Err(openshell_crypto::jws::JwsError::Unsupported)
+    }
+    fn import_jws_key(
+        &self,
+        der: &[u8],
+    ) -> Result<openshell_crypto::jws::SigningKey, openshell_crypto::jws::JwsError> {
+        self.0.backend().import_jws_key(der)
+    }
+    fn jws_verifying_key(
+        &self,
+        public_key: &[u8],
+    ) -> Result<openshell_crypto::jws::VerifyingKey, openshell_crypto::jws::JwsError> {
+        self.0.backend().jws_verifying_key(public_key)
     }
 }
 
@@ -154,9 +177,13 @@ fn selected_context_controls_application_adapters_and_cannot_be_replaced() {
     assert_eq!(JWT_VERIFIERS.load(Ordering::SeqCst), 1);
     assert_eq!(
         openshell_crypto::tls::configuration_provider()
-            .cipher_suites
+            .kx_groups
             .len(),
         1
+    );
+    assert_eq!(
+        openshell_crypto::jws::SigningKey::generate().unwrap_err(),
+        openshell_crypto::jws::JwsError::Unsupported
     );
     assert!(std::sync::Arc::ptr_eq(
         openshell_crypto::tls::ensure_default_provider(),
@@ -164,7 +191,7 @@ fn selected_context_controls_application_adapters_and_cannot_be_replaced() {
     ));
     let key = CryptoContext::default()
         .backend()
-        .generate_keypair(&rcgen::PKCS_ECDSA_P256_SHA256)
+        .generate_keypair(&rcgen::PKCS_ECDSA_P384_SHA384)
         .unwrap();
     let cert = openshell_crypto::pki::self_signed(
         rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap(),
@@ -185,11 +212,14 @@ fn selected_context_controls_application_adapters_and_cannot_be_replaced() {
             rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der().unwrap()).into(),
         )
         .unwrap();
-    assert_eq!(client.crypto_provider().cipher_suites.len(), 1);
-    assert_eq!(server.crypto_provider().cipher_suites.len(), 1);
-    let suite = client.crypto_provider().cipher_suites[0].suite();
+    assert_eq!(client.crypto_provider().kx_groups.len(), 1);
+    assert_eq!(server.crypto_provider().kx_groups.len(), 1);
+    let group = client.crypto_provider().kx_groups[0].name();
     let (client, _) = common::handshake(client, server, "localhost").unwrap();
-    assert_eq!(client.negotiated_cipher_suite().unwrap().suite(), suite);
+    assert_eq!(
+        client.negotiated_key_exchange_group().unwrap().name(),
+        group
+    );
     assert_eq!(
         openshell_crypto::default_context()
             .verify_posture(false)

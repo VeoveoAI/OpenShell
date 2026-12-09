@@ -292,8 +292,16 @@ impl OpenSsl {
 }
 
 impl ProtocolBackend for OpenSsl {
+    /// Refuses TLS: `rustls-openssl` 0.4.1 has no `MLKEM1024` group, so it cannot
+    /// provide the cryptography profile. The provider keeps OpenSSL's key loading
+    /// and verification algorithms but offers no cipher suite or key-exchange
+    /// group, so every facade builder returns a configuration error.
     fn tls_provider(&self) -> rustls::crypto::CryptoProvider {
-        rustls_openssl::default_provider()
+        rustls::crypto::CryptoProvider {
+            cipher_suites: Vec::new(),
+            kx_groups: Vec::new(),
+            ..rustls_openssl::default_provider()
+        }
     }
     fn generate_keypair(
         &self,
@@ -320,6 +328,21 @@ impl ProtocolBackend for OpenSsl {
     }
     fn jwt_provider(&self) -> &'static jsonwebtoken::crypto::CryptoProvider {
         jwt::provider()
+    }
+    // The `openssl` crate exposes no ML-DSA, so this backend refuses JWS.
+    fn generate_jws_key(
+        &self,
+    ) -> Result<(crate::jws::SigningKey, Zeroizing<Vec<u8>>), crate::jws::JwsError> {
+        Err(crate::jws::JwsError::Unsupported)
+    }
+    fn import_jws_key(&self, _: &[u8]) -> Result<crate::jws::SigningKey, crate::jws::JwsError> {
+        Err(crate::jws::JwsError::Unsupported)
+    }
+    fn jws_verifying_key(
+        &self,
+        _: &[u8],
+    ) -> Result<crate::jws::VerifyingKey, crate::jws::JwsError> {
+        Err(crate::jws::JwsError::Unsupported)
     }
 }
 

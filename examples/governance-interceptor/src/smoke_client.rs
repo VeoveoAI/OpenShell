@@ -3,12 +3,11 @@
 
 //! Authenticated negative-path client for the governance example smoke suite.
 
-use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use openshell_core::proto::{
     GetSandboxConfigRequest, NetworkActivitySummary, PolicyChunk, SubmitPolicyAnalysisRequest,
     UpdateConfigRequest, open_shell_client::OpenShellClient,
 };
-use openshell_crypto::jwt::encode;
+use openshell_crypto::jws;
 use serde::Serialize;
 use tonic::Code;
 use tonic::metadata::AsciiMetadataValue;
@@ -159,10 +158,12 @@ fn mint_sandbox_token(
         exp: 0,
         sandbox_id: sandbox_id.to_string(),
     };
-    let mut header = Header::new(Algorithm::EdDSA);
-    header.kid = Some(kid.to_string());
-    let key = EncodingKey::from_ed_pem(signing_key_pem)?;
-    Ok(encode(&header, &claims, &key)?)
+    // The gateway's ML-DSA-87 key is named by its RFC 7638 thumbprint.
+    let key = jws::SigningKey::from_pkcs8_pem(signing_key_pem)?;
+    if key.key_id() != kid.trim() {
+        return Err("the signing key's thumbprint does not match the key ID".into());
+    }
+    Ok(key.sign(None, &claims)?)
 }
 
 fn expect_permission_denied<T>(

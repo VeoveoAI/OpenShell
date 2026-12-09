@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use openshell_crypto::{
-    Capabilities, CryptoBackend, CryptoContext, CryptoError, Digest, ProtocolBackend, aead, pki,
+    Capabilities, CryptoBackend, CryptoContext, CryptoError, Digest, ProtocolBackend, aead, jws,
+    pki,
 };
 use openshell_sandbox_backend::boundary_protocol::{FrameError, Request, RequestEnvelope};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -69,6 +70,17 @@ impl ProtocolBackend for Backend {
         unreachable!()
     }
     fn import_keypair_der(&self, _: &[u8]) -> Result<pki::KeyPair, rcgen::Error> {
+        unreachable!()
+    }
+    fn generate_jws_key(
+        &self,
+    ) -> Result<(jws::SigningKey, jws::Zeroizing<Vec<u8>>), jws::JwsError> {
+        unreachable!()
+    }
+    fn import_jws_key(&self, _: &[u8]) -> Result<jws::SigningKey, jws::JwsError> {
+        unreachable!()
+    }
+    fn jws_verifying_key(&self, _: &[u8]) -> Result<jws::VerifyingKey, jws::JwsError> {
         unreachable!()
     }
 }

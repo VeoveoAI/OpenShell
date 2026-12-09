@@ -162,7 +162,7 @@ fn gateway_discovery_response(
     Json(serde_json::json!({
         "issuer": issuer.issuer(),
         "jwks_uri": format!("{base_url}/.well-known/jwks.json"),
-        "id_token_signing_alg_values_supported": ["EdDSA"],
+        "id_token_signing_alg_values_supported": [openshell_crypto::jws::ALGORITHM],
         "response_types_supported": ["id_token"],
         "subject_types_supported": ["public"],
         "scopes_supported": ["openid"],
@@ -850,9 +850,8 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let key = &issuer.jwks().keys[0];
         assert_eq!(key.kid, material.kid);
-        assert_eq!(key.kty, "OKP");
-        assert_eq!(key.crv, "Ed25519");
-        assert_eq!(key.alg, "EdDSA");
+        assert_eq!(key.kty, "AKP");
+        assert_eq!(key.alg, "ML-DSA-87");
         assert_eq!(key.key_use, "sig");
     }
 
@@ -895,8 +894,8 @@ mod tests {
             "https://gateway.example:8443/.well-known/jwks.json"
         );
         assert_eq!(
-            document["id_token_signing_alg_values_supported"][0],
-            "EdDSA"
+            document["id_token_signing_alg_values_supported"],
+            serde_json::json!(["ML-DSA-87"])
         );
     }
 

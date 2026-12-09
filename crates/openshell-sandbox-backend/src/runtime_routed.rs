@@ -665,23 +665,19 @@ mod tests {
         stream: tokio::net::TcpStream,
         identity: &SandboxTlsMaterial,
     ) -> std::io::Result<tokio_rustls::server::TlsStream<tokio::net::TcpStream>> {
-        let mut config = rustls::ServerConfig::builder_with_provider(
-            openshell_crypto::tls::configuration_provider(),
-        )
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(
-            CertificateDer::pem_reader_iter(&mut identity.certificate_chain_pem.as_bytes())
-                .collect::<Result<Vec<_>, _>>()
-                .unwrap(),
-            PrivateKeyDer::pem_reader_iter(&mut identity.private_key_pem.as_bytes())
-                .next()
-                .transpose()
-                .unwrap()
-                .unwrap(),
-        )
-        .unwrap();
+        let mut config = openshell_crypto::tls::server_builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                CertificateDer::pem_reader_iter(&mut identity.certificate_chain_pem.as_bytes())
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap(),
+                PrivateKeyDer::pem_reader_iter(&mut identity.private_key_pem.as_bytes())
+                    .next()
+                    .transpose()
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap();
         config.alpn_protocols = vec![b"h2".to_vec()];
         tokio_rustls::TlsAcceptor::from(Arc::new(config))
             .accept(stream)

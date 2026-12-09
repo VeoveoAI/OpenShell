@@ -10,7 +10,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, decode_header};
 use openshell_core::proto::gateway_interceptor::v1::{
     DescribeRequest, GatewayInterceptorPhase, InterceptorBinding, InterceptorEvaluation,
     InterceptorManifest, InterceptorResult, InterceptorSelector, JsonPatch,
@@ -22,7 +21,7 @@ use openshell_core::proto::{
     ListSandboxesRequest, ProviderProfile, Sandbox, SandboxPhase, SandboxPolicy,
     UpdateConfigRequest, open_shell_client::OpenShellClient,
 };
-use openshell_crypto::jwt::{decode, encode};
+use openshell_crypto::jws;
 use openshell_policy::parse_sandbox_policy;
 use openshell_providers::{ProviderTypeProfile, normalize_profile_id};
 use policy_hash::{
@@ -60,15 +59,14 @@ const DEFAULT_POLICY_WATCH_INTERVAL_MS: u64 = 1_000;
 
 #[derive(Clone)]
 struct PolicySigner {
-    encoding_key: EncodingKey,
-    decoding_key: DecodingKey,
-    kid: String,
+    signing_key: jws::SigningKey,
+    verifying_key: jws::VerifyingKey,
 }
 
 impl std::fmt::Debug for PolicySigner {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PolicySigner")
-            .field("kid", &self.kid)
+            .field("kid", &self.kid())
             .finish_non_exhaustive()
     }
 }
@@ -97,27 +95,21 @@ struct ProfileSignatureClaims {
 }
 
 impl PolicySigner {
+    /// An ML-DSA-87 key named by its RFC 7638 thumbprint.
     fn generate() -> Result<Self, String> {
-        let keypair = openshell_crypto::pki::generate_jwt_keypair()
+        let (signing_key, _pkcs8) = jws::SigningKey::generate()
             .map_err(|err| format!("failed to generate policy signing key: {err}"))?;
-        let signing_key_pem = keypair
-            .serialize_pem()
-            .map_err(|error| format!("export signing key: {error}"))?;
-        let public_key_pem = keypair.public_key_pem();
-        let encoding_key = EncodingKey::from_ed_pem(signing_key_pem.as_bytes())
-            .map_err(|err| format!("failed to parse policy signing key: {err}"))?;
-        let decoding_key = DecodingKey::from_ed_pem(public_key_pem.as_bytes())
-            .map_err(|err| format!("failed to parse policy verification key: {err}"))?;
-        let kid = kid_from_public_key_der(&keypair.public_key_der())?;
+        let verifying_key = signing_key
+            .verifying_key()
+            .map_err(|err| format!("failed to derive policy verification key: {err}"))?;
         Ok(Self {
-            encoding_key,
-            decoding_key,
-            kid,
+            signing_key,
+            verifying_key,
         })
     }
 
     fn kid(&self) -> &str {
-        &self.kid
+        self.signing_key.key_id()
     }
 
     fn sign_policy(&self, policy_hash: &str) -> Result<String, String> {
@@ -130,9 +122,8 @@ impl PolicySigner {
             hash_algorithm: HASH_ALGORITHM.to_string(),
             policy_sha256: policy_hash.to_string(),
         };
-        let mut header = Header::new(Algorithm::EdDSA);
-        header.kid = Some(self.kid.clone());
-        encode(&header, &claims, &self.encoding_key)
+        self.signing_key
+            .sign(None, &claims)
             .map_err(|err| format!("failed to sign policy JWT: {err}"))
     }
 
@@ -147,41 +138,41 @@ impl PolicySigner {
             profile_id: profile_id.to_string(),
             profile_sha256: profile_hash.to_string(),
         };
-        let mut header = Header::new(Algorithm::EdDSA);
-        header.kid = Some(self.kid.clone());
-        encode(&header, &claims, &self.encoding_key)
+        self.signing_key
+            .sign(None, &claims)
             .map_err(|err| format!("failed to sign provider profile JWT: {err}"))
     }
 
     fn verify_policy_signature(&self, token: &str, policy_hash: &str) -> Result<(), String> {
-        let header = decode_header(token)
+        let header = jws::decode_header(token)
             .map_err(|err| format!("failed to decode policy JWT header: {err}"))?;
-        if header.kid.as_deref() != Some(self.kid.as_str()) {
+        if header.kid.as_deref() != Some(self.kid()) {
             return Err("unexpected policy signing key id".to_string());
         }
-        if header.alg != Algorithm::EdDSA {
+        if header.alg != jws::ALGORITHM {
             return Err("unexpected policy signing algorithm".to_string());
         }
 
-        let mut validation = Validation::new(Algorithm::EdDSA);
-        validation.algorithms = vec![Algorithm::EdDSA];
+        let mut validation = jws::Validation::default();
         validation.set_issuer(&[POLICY_JWT_ISSUER]);
         validation.set_audience(&[POLICY_JWT_AUDIENCE]);
         validation.set_required_spec_claims(&["iss", "aud", "exp", "sub"]);
         validation.validate_exp = false;
 
-        let data = decode::<PolicySignatureClaims>(token, &self.decoding_key, &validation)
+        let claims: PolicySignatureClaims = self
+            .verifying_key
+            .decode(token, &validation)
             .map_err(|err| format!("failed to verify policy JWT: {err}"))?;
-        if data.claims.sub != POLICY_JWT_SUBJECT {
+        if claims.sub != POLICY_JWT_SUBJECT {
             return Err("unexpected policy JWT subject".to_string());
         }
-        if data.claims.hash_algorithm != HASH_ALGORITHM {
+        if claims.hash_algorithm != HASH_ALGORITHM {
             return Err("unexpected policy hash algorithm".to_string());
         }
-        if !is_v2_digest(&data.claims.policy_sha256) {
+        if !is_v2_digest(&claims.policy_sha256) {
             return Err("unexpected policy hash format".to_string());
         }
-        if data.claims.policy_sha256 != policy_hash {
+        if claims.policy_sha256 != policy_hash {
             return Err("signed policy hash does not match sandbox policy".to_string());
         }
         Ok(())
@@ -194,37 +185,38 @@ impl PolicySigner {
         profile_id: &str,
         profile_hash: &str,
     ) -> Result<(), String> {
-        let header = decode_header(token)
+        let header = jws::decode_header(token)
             .map_err(|err| format!("failed to decode provider profile JWT header: {err}"))?;
-        if header.kid.as_deref() != Some(self.kid.as_str()) {
+        if header.kid.as_deref() != Some(self.kid()) {
             return Err("unexpected provider profile signing key id".to_string());
         }
-        if header.alg != Algorithm::EdDSA {
+        if header.alg != jws::ALGORITHM {
             return Err("unexpected provider profile signing algorithm".to_string());
         }
 
-        let mut validation = Validation::new(Algorithm::EdDSA);
-        validation.algorithms = vec![Algorithm::EdDSA];
+        let mut validation = jws::Validation::default();
         validation.set_issuer(&[POLICY_JWT_ISSUER]);
         validation.set_audience(&[PROFILE_JWT_AUDIENCE]);
         validation.set_required_spec_claims(&["iss", "aud", "exp", "sub"]);
         validation.validate_exp = false;
 
-        let data = decode::<ProfileSignatureClaims>(token, &self.decoding_key, &validation)
+        let claims: ProfileSignatureClaims = self
+            .verifying_key
+            .decode(token, &validation)
             .map_err(|err| format!("failed to verify provider profile JWT: {err}"))?;
-        if data.claims.sub != format!("{PROFILE_JWT_SUBJECT_PREFIX}{profile_id}") {
+        if claims.sub != format!("{PROFILE_JWT_SUBJECT_PREFIX}{profile_id}") {
             return Err("unexpected provider profile JWT subject".to_string());
         }
-        if data.claims.profile_id != profile_id {
+        if claims.profile_id != profile_id {
             return Err("unexpected provider profile id".to_string());
         }
-        if data.claims.hash_algorithm != HASH_ALGORITHM {
+        if claims.hash_algorithm != HASH_ALGORITHM {
             return Err("unexpected provider profile hash algorithm".to_string());
         }
-        if !is_v2_digest(&data.claims.profile_sha256) {
+        if !is_v2_digest(&claims.profile_sha256) {
             return Err("unexpected provider profile hash format".to_string());
         }
-        if data.claims.profile_sha256 != profile_hash {
+        if claims.profile_sha256 != profile_hash {
             return Err("signed provider profile hash does not match profile".to_string());
         }
         Ok(())
@@ -1056,21 +1048,6 @@ fn json_pointer_escape(value: &str) -> String {
 
 fn normalize_for_struct(value: Value) -> Result<Value, String> {
     json_to_proto_value(&value).map(|value| proto_value_to_json(&value))
-}
-
-fn kid_from_public_key_der(public_key_der: &[u8]) -> Result<String, String> {
-    let digest = openshell_crypto::sha256(public_key_der).map_err(|error| error.to_string())?;
-    Ok(hex_encode_prefix(&digest, 16))
-}
-
-fn hex_encode_prefix(bytes: &[u8], n: usize) -> String {
-    use std::fmt::Write as _;
-
-    let mut out = String::with_capacity(n * 2);
-    for byte in bytes.iter().take(n) {
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
 }
 
 fn now_secs() -> i64 {

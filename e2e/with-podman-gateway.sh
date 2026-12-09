@@ -566,7 +566,7 @@ if [ "${ADDITIONAL_CA_MODE}" = "1" ]; then
 fi
 
 echo "Starting openshell-gateway on port ${HOST_PORT} (namespace: ${E2E_NAMESPACE})..."
-e2e_generate_gateway_jwt "${JWT_DIR}"
+e2e_generate_gateway_jwt "${GATEWAY_BIN}" "${JWT_DIR}"
 
 GATEWAY_CONFIG="${STATE_DIR}/gateway.toml"
 e2e_write_podman_gateway_config \

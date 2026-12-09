@@ -17,9 +17,9 @@ fn spiffe_verifies_signed_jwt_svids_with_the_selected_crypto_backend() {
         "keys": [{
             "kty": "EC",
             "kid": "test-key",
-            "crv": "P-256",
-            "x": URL_SAFE_NO_PAD.encode(&public_key[1..33]),
-            "y": URL_SAFE_NO_PAD.encode(&public_key[33..65]),
+            "crv": "P-384",
+            "x": URL_SAFE_NO_PAD.encode(&public_key[1..49]),
+            "y": URL_SAFE_NO_PAD.encode(&public_key[49..97]),
         }],
     });
     let mut bundles = JwtBundleSet::new();
@@ -31,7 +31,7 @@ fn spiffe_verifies_signed_jwt_svids_with_the_selected_crypto_backend() {
         .unwrap(),
     );
 
-    let mut header = Header::new(Algorithm::ES256);
+    let mut header = Header::new(Algorithm::ES384);
     header.kid = Some("test-key".into());
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
